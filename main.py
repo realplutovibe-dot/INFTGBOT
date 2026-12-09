@@ -131,6 +131,8 @@ APP_PORT = os.environ.get("PORT", "8000")
 DUPLICATE_CAP = 2
 TOTAL_RECORDS = 2_504_793_870
 NUM_INDEX_SHARDS = 7
+SEARCH_TIME_BUDGET_SECONDS = max(3.0, float(os.environ.get("ICMR_SEARCH_BUDGET_SEC", "12.0")))
+MAX_CONSECUTIVE_SHARD_ERRORS = max(2, int(os.environ.get("ICMR_MAX_SHARD_ERRORS", "5")))
 
 BUCKET_PHONE_SHARDS: dict[str, list[str]] = {
     "HiTeckGroup/Hiteckgroop": [
@@ -335,19 +337,21 @@ def _get_conn(force_refresh: bool = False) -> duckdb.DuckDBPyConnection:
 
 def _query_duckdb_with_retry(sql: str) -> tuple[list[str], list[tuple[Any, ...]]]:
     global _LAST_INDEX_ERROR
+    con = _get_conn(force_refresh=False)
     try:
-        con = _get_conn(force_refresh=False)
         rows = con.execute(sql).fetchall()
-        columns = [col[0] for col in con.description]
+        columns = [col[0] for col in con.description] if con.description else []
         _LAST_INDEX_ERROR = ""
         return columns, rows
-    except Exception as first_exc:
-        logger.warning("DuckDB query attempt 1 failed (%s); refreshing connection...", first_exc)
-        con = _get_conn(force_refresh=True)
-        rows = con.execute(sql).fetchall()
-        columns = [col[0] for col in con.description]
-        _LAST_INDEX_ERROR = ""
-        return columns, rows
+    except Exception as exc:
+        err_str = str(exc)
+        # Only reset the DuckDB connection if the connection/catalog itself broke, not for missing/schema-mismatched shards
+        if any(k in err_str.lower() for k in ("catalog", "connection", "out of memory", "io error", "http")):
+            try:
+                _get_conn(force_refresh=True)
+            except Exception:
+                pass
+        raise exc
 
 
 # ── Deduplication & Linked Identifiers ───────────────────────────────────────
@@ -420,14 +424,19 @@ def _search_phone_index(phone: str, limit: int = 10) -> dict[str, Any]:
             "results": [],
         }
 
-    per_shard_limit = max(2, min(limit * DUPLICATE_CAP + 4, 25))
+    target_raw = max(2, limit * DUPLICATE_CAP)
+    per_shard_limit = max(2, min(target_raw + 2, 15))
     collected: list[dict[str, Any]] = []
-    seen_buckets: set[str] = set()
     shard_errors: list[str] = []
+    consecutive_errors = 0
+    deadline = time.monotonic() + SEARCH_TIME_BUDGET_SECONDS
 
     for shard_url in REMOTE_INDEXES["phone"]:
-        b_name = _bucket_label_from_path(shard_url)
-        if len(collected) >= limit * DUPLICATE_CAP and len(seen_buckets) >= 2:
+        if len(collected) >= target_raw:
+            break
+        if time.monotonic() >= deadline:
+            break
+        if consecutive_errors >= MAX_CONSECUTIVE_SHARD_ERRORS and not collected:
             break
         try:
             shard_rows = _query_single_shard_exact(
@@ -436,16 +445,17 @@ def _search_phone_index(phone: str, limit: int = 10) -> dict[str, Any]:
                 exact_value=cleaned,
                 shard_limit=per_shard_limit,
             )
+            consecutive_errors = 0
             if shard_rows:
-                seen_buckets.add(b_name)
                 collected.extend(shard_rows)
         except Exception as exc:
+            consecutive_errors += 1
             shard_errors.append(f"{shard_url.split('/')[-1]}: {type(exc).__name__}")
-            logger.debug("Shard %s skipped during phone lookup: %s", shard_url, exc)
 
-    if not collected and shard_errors and len(shard_errors) == len(REMOTE_INDEXES["phone"]):
+    if shard_errors:
         _LAST_INDEX_ERROR = "; ".join(shard_errors[:3])
-        raise RuntimeError(_LAST_INDEX_ERROR)
+        if not collected:
+            logger.warning("Phone lookup %s had shard errors: %s", cleaned, _LAST_INDEX_ERROR)
 
     results = _cap_duplicates(collected, limit=limit)
     return {
@@ -470,12 +480,19 @@ def _search_aadhar_index(aadhar: str, limit: int = 10) -> dict[str, Any]:
             "results": [],
         }
 
-    per_shard_limit = max(2, min(limit * DUPLICATE_CAP + 4, 25))
+    target_raw = max(2, limit * DUPLICATE_CAP)
+    per_shard_limit = max(2, min(target_raw + 2, 15))
     collected: list[dict[str, Any]] = []
     shard_errors: list[str] = []
+    consecutive_errors = 0
+    deadline = time.monotonic() + SEARCH_TIME_BUDGET_SECONDS
 
     for shard_url in REMOTE_INDEXES["aadhar"]:
-        if len(collected) >= limit * DUPLICATE_CAP:
+        if len(collected) >= target_raw:
+            break
+        if time.monotonic() >= deadline:
+            break
+        if consecutive_errors >= MAX_CONSECUTIVE_SHARD_ERRORS and not collected:
             break
         try:
             shard_rows = _query_single_shard_exact(
@@ -484,15 +501,17 @@ def _search_aadhar_index(aadhar: str, limit: int = 10) -> dict[str, Any]:
                 exact_value=cleaned,
                 shard_limit=per_shard_limit,
             )
+            consecutive_errors = 0
             if shard_rows:
                 collected.extend(shard_rows)
         except Exception as exc:
+            consecutive_errors += 1
             shard_errors.append(f"{shard_url.split('/')[-1]}: {type(exc).__name__}")
-            logger.debug("Shard %s skipped during aadhaar lookup: %s", shard_url, exc)
 
-    if not collected and shard_errors and len(shard_errors) == len(REMOTE_INDEXES["aadhar"]):
+    if shard_errors:
         _LAST_INDEX_ERROR = "; ".join(shard_errors[:3])
-        raise RuntimeError(_LAST_INDEX_ERROR)
+        if not collected:
+            logger.warning("Aadhaar lookup %s had shard errors: %s", cleaned, _LAST_INDEX_ERROR)
 
     results = _cap_duplicates(collected, limit=limit)
     return {
@@ -2752,7 +2771,7 @@ def root() -> dict[str, Any]:
     }
 
 
-@fastapi_app.get("/health")
+@fastapi_app.api_route("/health", methods=["GET", "HEAD"])
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
