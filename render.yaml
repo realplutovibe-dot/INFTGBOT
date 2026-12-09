@@ -17,21 +17,27 @@ services:
       - key: FORCE_CHANNELS
         value: ""
       - key: DEFAULT_SIGNUP_CREDITS
-        value: "3"
+        value: "5"
       - key: TG_RESULTS_LIMIT
         value: "3"
       - key: BOT_STATE_DB
         value: /tmp/bot_state.sqlite3
+      - key: ICMR_HF_BUCKETS
+        value: HiTeckGroup/Hiteckgroop,zxzengzo/truecaller
+      - key: ICMR_HF_BUCKET
+        value: HiTeckGroup/Hiteckgroop
       - key: ICMR_HF_INDEX_BASE
-        value: https://huggingface.co/datasets/Kzr0xx/icrm-hitek-full-db-mixed/resolve/main
+        value: hf://buckets/HiTeckGroup/Hiteckgroop
       - key: ICMR_INDEX_SOURCE
-        value: remote
+        value: multi-bucket
       - key: ICMR_PARALLEL
-        value: "2"
+        value: "1"
       - key: ICMR_THREADS_PER_CONN
-        value: "2"
+        value: "1"
+      - key: DUCKDB_MEMORY_LIMIT
+        value: 256MB
       - key: GITHUB_BACKUP_ENABLED
-        value: "true"
+        value: "false"
       - key: GITHUB_TOKEN
         sync: false
       - key: GITHUB_BACKUP_REPO

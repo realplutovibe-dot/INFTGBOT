@@ -62,19 +62,94 @@ def get_recent_logs(limit: int = 25) -> list[str]:
     return items[-safe_limit:]
 
 
+def log_bot_activity(
+    event_type: str,
+    user_id: int | None,
+    username: str,
+    detail: str,
+) -> None:
+    uname_clean = (username or "").lstrip("@").strip()
+    ts = int(time.time())
+    try:
+        state_exec(
+            "INSERT INTO activity_logs (event_type, user_id, username, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (event_type.upper(), user_id, uname_clean, detail, ts),
+            commit=True,
+            sync_github=False,
+        )
+    except Exception as exc:
+        logger.debug("Activity log insert skipped/failed: %s", exc)
+
+
+def format_activity_logs(limit: int = 20, event_filter: str | None = None) -> str:
+    safe_limit = max(1, min(50, limit))
+    if event_filter:
+        rows = state_exec(
+            "SELECT event_type, user_id, username, detail, created_at FROM activity_logs WHERE event_type = ? ORDER BY id DESC LIMIT ?",
+            (event_filter.upper(), safe_limit),
+            fetch="all",
+        )
+    else:
+        rows = state_exec(
+            "SELECT event_type, user_id, username, detail, created_at FROM activity_logs ORDER BY id DESC LIMIT ?",
+            (safe_limit,),
+            fetch="all",
+        )
+    if not rows:
+        return "No bot activity events recorded yet."
+    lines: list[str] = []
+    for r in reversed(rows):
+        t_str = time.strftime("%H:%M:%S", time.gmtime(int(r["created_at"])))
+        u_tag = f"@{r['username']}" if r["username"] else (f"id:{r['user_id']}" if r["user_id"] else "system")
+        lines.append(f"[{t_str}] {r['event_type']} | {u_tag} | {r['detail']}")
+    return "\n".join(lines)
+
+
 # ── Configuration (100% Environment-Driven) ──────────────────────────────────
+DEFAULT_BUCKETS_RAW = os.environ.get(
+    "ICMR_HF_BUCKETS",
+    "HiTeckGroup/Hiteckgroop,zxzengzo/truecaller",
+).strip()
+HF_BUCKETS: list[str] = [
+    b.strip() for b in DEFAULT_BUCKETS_RAW.split(",") if b.strip()
+]
+if not HF_BUCKETS:
+    HF_BUCKETS = ["HiTeckGroup/Hiteckgroop", "zxzengzo/truecaller"]
+
+HF_BUCKET_ID = HF_BUCKETS[0]
 HF_INDEX_BASE = os.environ.get(
     "ICMR_HF_INDEX_BASE",
-    "https://huggingface.co/datasets/Kzr0xx/icrm-hitek-full-db-mixed/resolve/main",
+    f"hf://buckets/{HF_BUCKET_ID}",
 ).rstrip("/")
-INDEX_SOURCE = os.environ.get("ICMR_INDEX_SOURCE", "remote").strip().lower()
-PARALLELISM = max(1, int(os.environ.get("ICMR_PARALLEL", "2")))
-THREADS_PER_CONN = max(1, int(os.environ.get("ICMR_THREADS_PER_CONN", "2")))
+INDEX_SOURCE = os.environ.get("ICMR_INDEX_SOURCE", "multi-bucket").strip().lower()
+
+# Keep free-tier Render resource footprint tight (low RAM, low concurrent threads)
+PARALLELISM = max(1, min(2, int(os.environ.get("ICMR_PARALLEL", "1"))))
+THREADS_PER_CONN = max(1, min(2, int(os.environ.get("ICMR_THREADS_PER_CONN", "1"))))
 APP_PORT = os.environ.get("PORT", "8000")
 
 DUPLICATE_CAP = 2
 TOTAL_RECORDS = 2_504_793_870
 NUM_INDEX_SHARDS = 7
+
+BUCKET_PHONE_SHARDS: dict[str, list[str]] = {
+    "HiTeckGroup/Hiteckgroop": [
+        f"hf://buckets/HiTeckGroup/Hiteckgroop/idx_phone.{i}.parquet" for i in range(7)
+    ],
+    "zxzengzo/truecaller": [
+        "hf://buckets/zxzengzo/truecaller/idx_phone.parquet",
+        *[
+            f"hf://buckets/zxzengzo/truecaller/idx_phone.{i}.parquet"
+            for i in [3, 4, 5, 6, 7, 8, 9, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+        ],
+    ],
+}
+
+BUCKET_AADHAR_SHARDS: dict[str, list[str]] = {
+    "HiTeckGroup/Hiteckgroop": [
+        f"hf://buckets/HiTeckGroup/Hiteckgroop/idx_aadhar.{i}.parquet" for i in range(7)
+    ],
+}
 
 SEARCH_FIELDS = [
     "name",
@@ -88,13 +163,22 @@ SEARCH_FIELDS = [
     "state",
     "town",
     "source",
+    "dataset_bucket",
 ]
 NUMBER_FIELDS = ["phoneNumber", "aadharNumber", "otherNumber"]
 VALID_MODES = {"exact", "contains"}
 
 REMOTE_INDEXES: dict[str, list[str]] = {
-    "phone": [f"{HF_INDEX_BASE}/idx_phone.{i}.parquet" for i in range(NUM_INDEX_SHARDS)],
-    "aadhar": [f"{HF_INDEX_BASE}/idx_aadhar.{i}.parquet" for i in range(NUM_INDEX_SHARDS)],
+    "phone": [
+        path
+        for b in HF_BUCKETS
+        for path in BUCKET_PHONE_SHARDS.get(b, [f"hf://buckets/{b}/idx_phone.parquet"])
+    ],
+    "aadhar": [
+        path
+        for b in HF_BUCKETS
+        for path in BUCKET_AADHAR_SHARDS.get(b, [])
+    ],
 }
 
 # Telegram & Bot State Configuration (Zero Hardcoded Secrets/Channels/Usernames)
@@ -127,46 +211,107 @@ GITHUB_BACKUP_DEBOUNCE_SECONDS = max(
     3, int(os.environ.get("GITHUB_BACKUP_DEBOUNCE_SECONDS", "10"))
 )
 
-# ── DuckDB Connection Pool (HuggingFace Remote Parquet) ──────────────────────
+# ── DuckDB Connection Pool (HuggingFace Bucket Parquet) ──────────────────────
 _conns: list[duckdb.DuckDBPyConnection] = []
 _conns_lock = threading.Lock()
 _thread_local = threading.local()
 executor = ThreadPoolExecutor(max_workers=PARALLELISM, thread_name_prefix="duckdb_worker")
+_LAST_INDEX_ERROR: str = ""
 
 
 def _idx_ready(kind: str) -> bool:
     return kind in REMOTE_INDEXES and bool(REMOTE_INDEXES[kind])
 
 
-_LAST_INDEX_ERROR: str = ""
+def _sql_str(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def _build_parquet_reader_expr(urls: list[str]) -> str:
+    quoted_urls = ", ".join(_sql_str(u) for u in urls)
+    return f"read_parquet([{quoted_urls}], union_by_name=true)"
 
 
 def _new_conn() -> duckdb.DuckDBPyConnection:
     global _LAST_INDEX_ERROR
     os.makedirs("/tmp/duckdb_extensions", exist_ok=True)
-    con = duckdb.connect()
-    con.execute("SET home_directory='/tmp'")
-    con.execute("SET extension_directory='/tmp/duckdb_extensions'")
-    con.execute("SET enable_external_access=true")
-    try:
-        con.execute("LOAD parquet;")
-    except Exception:
-        con.execute("INSTALL parquet; LOAD parquet;")
-    try:
-        con.execute("LOAD httpfs;")
-    except Exception:
-        con.execute("INSTALL httpfs; LOAD httpfs;")
+    # Pass enable_external_access=True at creation time (never toggle after database is running)
+    # Cap memory_limit so free-tier Render never OOMs during Parquet metadata/row-group reads
+    con = duckdb.connect(
+        database=":memory:",
+        config={
+            "enable_external_access": True,
+            "home_directory": "/tmp",
+            "extension_directory": "/tmp/duckdb_extensions",
+            "threads": THREADS_PER_CONN,
+            "memory_limit": os.environ.get("DUCKDB_MEMORY_LIMIT", "256MB"),
+            "preserve_insertion_order": False,
+        },
+    )
+    for ext in ("parquet", "httpfs"):
+        try:
+            con.execute(f"LOAD {ext};")
+        except Exception:
+            con.execute(f"INSTALL {ext}; LOAD {ext};")
 
     for kind, urls in REMOTE_INDEXES.items():
+        if not urls:
+            continue
         view_name = f"people_{kind}"
-        quoted_urls = ", ".join(f"'{u.replace(chr(39), chr(39) * 2)}'" for u in urls)
-        con.execute(
-            f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet([{quoted_urls}], union_by_name=true)"
-        )
+        reader_expr = _build_parquet_reader_expr(urls)
+        con.execute(f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM {reader_expr}")
 
-    con.execute(f"SET threads = {THREADS_PER_CONN}")
     _LAST_INDEX_ERROR = ""
     return con
+
+
+def _bucket_label_from_path(path: str) -> str:
+    prefix = "hf://buckets/"
+    if path.startswith(prefix):
+        rest = path[len(prefix):]
+        parts = rest.split("/")
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+    return HF_BUCKET_ID
+
+
+def _query_single_shard_exact(
+    shard_url: str,
+    column_name: str,
+    exact_value: str,
+    shard_limit: int,
+) -> list[dict[str, Any]]:
+    escaped = _escape_sql_literal(exact_value)
+    bucket_name = _bucket_label_from_path(shard_url)
+    quoted_url = _sql_str(shard_url)
+    sql = (
+        f"SELECT *, {_sql_str(bucket_name)} AS dataset_bucket "
+        f"FROM read_parquet({quoted_url}) "
+        f"WHERE CAST({column_name} AS VARCHAR) = '{escaped}' "
+        f"LIMIT {int(shard_limit)}"
+    )
+    columns, rows = _query_duckdb_with_retry(sql)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(zip(columns, r))
+        if not item.get("source"):
+            item["source"] = bucket_name
+        out.append(item)
+    return out
+
+
+def _reset_thread_conn(slot: int) -> duckdb.DuckDBPyConnection:
+    with _conns_lock:
+        if slot < len(_conns):
+            try:
+                _conns[slot].close()
+            except Exception:
+                pass
+            _conns[slot] = _new_conn()
+            return _conns[slot]
+        while len(_conns) <= slot:
+            _conns.append(_new_conn())
+        return _conns[slot]
 
 
 def _thread_slot() -> int:
@@ -178,12 +323,31 @@ def _thread_slot() -> int:
     return slot
 
 
-def _get_conn() -> duckdb.DuckDBPyConnection:
+def _get_conn(force_refresh: bool = False) -> duckdb.DuckDBPyConnection:
     slot = _thread_slot()
+    if force_refresh:
+        return _reset_thread_conn(slot)
     with _conns_lock:
         while len(_conns) <= slot:
             _conns.append(_new_conn())
-    return _conns[slot]
+        return _conns[slot]
+
+
+def _query_duckdb_with_retry(sql: str) -> tuple[list[str], list[tuple[Any, ...]]]:
+    global _LAST_INDEX_ERROR
+    try:
+        con = _get_conn(force_refresh=False)
+        rows = con.execute(sql).fetchall()
+        columns = [col[0] for col in con.description]
+        _LAST_INDEX_ERROR = ""
+        return columns, rows
+    except Exception as first_exc:
+        logger.warning("DuckDB query attempt 1 failed (%s); refreshing connection...", first_exc)
+        con = _get_conn(force_refresh=True)
+        rows = con.execute(sql).fetchall()
+        columns = [col[0] for col in con.description]
+        _LAST_INDEX_ERROR = ""
+        return columns, rows
 
 
 # ── Deduplication & Linked Identifiers ───────────────────────────────────────
@@ -243,6 +407,7 @@ def _escape_like_pattern(value: str) -> str:
 
 
 def _search_phone_index(phone: str, limit: int = 10) -> dict[str, Any]:
+    global _LAST_INDEX_ERROR
     cleaned = "".join(ch for ch in phone.strip() if ch.isdigit())
     if len(cleaned) > 10 and cleaned.startswith("91"):
         cleaned = cleaned[-10:]
@@ -255,24 +420,46 @@ def _search_phone_index(phone: str, limit: int = 10) -> dict[str, Any]:
             "results": [],
         }
 
-    raw_limit = limit * DUPLICATE_CAP + 20
-    escaped = _escape_sql_literal(cleaned)
-    sql = f"SELECT * FROM people_phone WHERE phoneNumber = '{escaped}' LIMIT {raw_limit}"
+    per_shard_limit = max(2, min(limit * DUPLICATE_CAP + 4, 25))
+    collected: list[dict[str, Any]] = []
+    seen_buckets: set[str] = set()
+    shard_errors: list[str] = []
 
-    con = _get_conn()
-    rows = con.execute(sql).fetchall()
-    columns = [col[0] for col in con.description]
-    results = _cap_duplicates([dict(zip(columns, r)) for r in rows], limit=limit)
+    for shard_url in REMOTE_INDEXES["phone"]:
+        b_name = _bucket_label_from_path(shard_url)
+        if len(collected) >= limit * DUPLICATE_CAP and len(seen_buckets) >= 2:
+            break
+        try:
+            shard_rows = _query_single_shard_exact(
+                shard_url=shard_url,
+                column_name="phoneNumber",
+                exact_value=cleaned,
+                shard_limit=per_shard_limit,
+            )
+            if shard_rows:
+                seen_buckets.add(b_name)
+                collected.extend(shard_rows)
+        except Exception as exc:
+            shard_errors.append(f"{shard_url.split('/')[-1]}: {type(exc).__name__}")
+            logger.debug("Shard %s skipped during phone lookup: %s", shard_url, exc)
+
+    if not collected and shard_errors and len(shard_errors) == len(REMOTE_INDEXES["phone"]):
+        _LAST_INDEX_ERROR = "; ".join(shard_errors[:3])
+        raise RuntimeError(_LAST_INDEX_ERROR)
+
+    results = _cap_duplicates(collected, limit=limit)
     return {
         "field": "phoneNumber",
         "value": cleaned,
         "mode": "exact",
+        "buckets_queried": HF_BUCKETS,
         "count": len(results),
         "results": results,
     }
 
 
 def _search_aadhar_index(aadhar: str, limit: int = 10) -> dict[str, Any]:
+    global _LAST_INDEX_ERROR
     cleaned = "".join(ch for ch in aadhar.strip() if ch.isdigit())
     if not cleaned or not _idx_ready("aadhar"):
         return {
@@ -283,18 +470,36 @@ def _search_aadhar_index(aadhar: str, limit: int = 10) -> dict[str, Any]:
             "results": [],
         }
 
-    raw_limit = limit * DUPLICATE_CAP + 20
-    escaped = _escape_sql_literal(cleaned)
-    sql = f"SELECT * FROM people_aadhar WHERE aadharNumber = '{escaped}' LIMIT {raw_limit}"
+    per_shard_limit = max(2, min(limit * DUPLICATE_CAP + 4, 25))
+    collected: list[dict[str, Any]] = []
+    shard_errors: list[str] = []
 
-    con = _get_conn()
-    rows = con.execute(sql).fetchall()
-    columns = [col[0] for col in con.description]
-    results = _cap_duplicates([dict(zip(columns, r)) for r in rows], limit=limit)
+    for shard_url in REMOTE_INDEXES["aadhar"]:
+        if len(collected) >= limit * DUPLICATE_CAP:
+            break
+        try:
+            shard_rows = _query_single_shard_exact(
+                shard_url=shard_url,
+                column_name="aadharNumber",
+                exact_value=cleaned,
+                shard_limit=per_shard_limit,
+            )
+            if shard_rows:
+                collected.extend(shard_rows)
+        except Exception as exc:
+            shard_errors.append(f"{shard_url.split('/')[-1]}: {type(exc).__name__}")
+            logger.debug("Shard %s skipped during aadhaar lookup: %s", shard_url, exc)
+
+    if not collected and shard_errors and len(shard_errors) == len(REMOTE_INDEXES["aadhar"]):
+        _LAST_INDEX_ERROR = "; ".join(shard_errors[:3])
+        raise RuntimeError(_LAST_INDEX_ERROR)
+
+    results = _cap_duplicates(collected, limit=limit)
     return {
         "field": "aadharNumber",
         "value": cleaned,
         "mode": "exact",
+        "buckets_queried": HF_BUCKETS,
         "count": len(results),
         "results": results,
     }
@@ -333,9 +538,7 @@ def _run_field_search(
         f"LIMIT {raw_limit}"
     )
 
-    con = _get_conn()
-    rows = con.execute(sql).fetchall()
-    columns = [col[0] for col in con.description]
+    columns, rows = _query_duckdb_with_retry(sql)
     results = _cap_duplicates([dict(zip(columns, r)) for r in rows], limit=limit)
     return {
         "field": field,
@@ -573,6 +776,14 @@ def _init_state_db() -> None:
                 CREATE TABLE IF NOT EXISTS bot_config (
                     cfg_key TEXT PRIMARY KEY,
                     cfg_value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS activity_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    user_id INTEGER,
+                    username TEXT DEFAULT '',
+                    detail TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
                 );
                 """
             )
@@ -856,22 +1067,29 @@ def cancel_reply_keyboard() -> telebot.types.ReplyKeyboardMarkup:
 def quick_services_inline(is_user_admin: bool = False) -> telebot.types.InlineKeyboardMarkup:
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        telebot.types.InlineKeyboardButton("📱 Phone Lookup", callback_data="act:phone"),
-        telebot.types.InlineKeyboardButton("🆔 Aadhaar Lookup", callback_data="act:aadhar"),
+        telebot.types.InlineKeyboardButton("📞 Indian Number", callback_data="act:phone"),
+        telebot.types.InlineKeyboardButton("🪪 Aadhaar Lookup", callback_data="act:aadhar"),
     )
     kb.add(
         telebot.types.InlineKeyboardButton("👤 My Profile", callback_data="act:profile"),
         telebot.types.InlineKeyboardButton("💰 My Credits", callback_data="act:balance"),
     )
+    kb.add(
+        telebot.types.InlineKeyboardButton("🎁 Refer & Earn", callback_data="act:refer"),
+        telebot.types.InlineKeyboardButton("👑 Premium", callback_data="act:premium"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("🎟 Redeem Code", callback_data="act:redeem"),
+        telebot.types.InlineKeyboardButton("📘 Help", callback_data="act:help"),
+    )
     if is_user_admin:
         kb.add(
-            telebot.types.InlineKeyboardButton("🎟 Redeem Code", callback_data="act:redeem"),
-            telebot.types.InlineKeyboardButton("⚙️ Admin Console", callback_data="act:admin"),
+            telebot.types.InlineKeyboardButton("⚙️ Admin Panel", callback_data="act:admin"),
+            telebot.types.InlineKeyboardButton("📡 Ping", callback_data="act:ping"),
         )
     else:
         kb.add(
-            telebot.types.InlineKeyboardButton("🎟 Redeem Code", callback_data="act:redeem"),
-            telebot.types.InlineKeyboardButton("📘 Guide", callback_data="act:help"),
+            telebot.types.InlineKeyboardButton("💬 Contact Admin", callback_data="act:contact_admin"),
         )
     return kb
 
@@ -899,15 +1117,31 @@ def admin_inline_menu() -> telebot.types.InlineKeyboardMarkup:
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         telebot.types.InlineKeyboardButton("📊 System Stats", callback_data="adm:stats"),
-        telebot.types.InlineKeyboardButton("📜 Audit Logs", callback_data="adm:logs"),
+        telebot.types.InlineKeyboardButton("🧾 Activity Log", callback_data="adm:activity"),
     )
     kb.add(
-        telebot.types.InlineKeyboardButton("📢 Force Channels", callback_data="adm:channels"),
+        telebot.types.InlineKeyboardButton("➕ Add Credits", callback_data="adm:ui_addcr"),
+        telebot.types.InlineKeyboardButton("➖ Remove Credits", callback_data="adm:ui_remcr"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("👑 Set Premium", callback_data="adm:ui_prem"),
+        telebot.types.InlineKeyboardButton("🎟 Gen Code", callback_data="adm:ui_code"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("📢 Channels", callback_data="adm:channels"),
         telebot.types.InlineKeyboardButton("🛡 Protected IDs", callback_data="adm:protected"),
     )
     kb.add(
+        telebot.types.InlineKeyboardButton("🚫 Ban User", callback_data="adm:ui_ban"),
+        telebot.types.InlineKeyboardButton("✅ Unban User", callback_data="adm:ui_unban"),
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("🛠 Maintenance", callback_data="adm:ui_maint"),
+        telebot.types.InlineKeyboardButton("📡 Ping", callback_data="adm:ping"),
+    )
+    kb.add(
         telebot.types.InlineKeyboardButton("☁️ Sync GitHub DB", callback_data="adm:sync"),
-        telebot.types.InlineKeyboardButton("🛠 Admin Commands", callback_data="adm:cmds"),
+        telebot.types.InlineKeyboardButton("📜 Runtime Logs", callback_data="adm:logs"),
     )
     return kb
 
@@ -987,7 +1221,7 @@ def format_search_report(
         district = esc(row.get("district"))
         state = esc(row.get("state"))
         pincode = esc(row.get("pincode"))
-        source = esc(row.get("source"))
+        dataset_bucket = esc(row.get("dataset_bucket") or row.get("source") or HF_BUCKET_ID)
 
         location_parts = [p for p in (town, district, state) if p != "N/A"]
         location_str = ", ".join(location_parts) if location_parts else "N/A"
@@ -1013,7 +1247,7 @@ def format_search_report(
             f"<b>Linked</b>    : <code>{esc(linked_str)}</code>\n"
             f"<b>Region</b>    : <code>{esc(location_str)}</code>\n"
             f"<b>Address</b>   : <code>{address}</code>\n"
-            f"<b>Source</b>    : <code>{source}</code>"
+            f"<b>Dataset</b>   : <code>{dataset_bucket}</code>"
         )
         cards.append(card)
 
@@ -1070,6 +1304,20 @@ if bot is not None:
         user, is_new = get_or_create_user(uid, uname, full_name)
 
         if is_new:
+            log_bot_activity("JOIN", uid, uname, f"joined (id={uid})")
+            parts_start = (message.text or "").split(maxsplit=1)
+            if len(parts_start) == 2 and parts_start[1].strip().isdigit():
+                ref_uid = int(parts_start[1].strip())
+                if ref_uid != uid:
+                    ref_exists = state_exec("SELECT user_id FROM users WHERE user_id = ?", (ref_uid,), fetch="one")
+                    if ref_exists:
+                        state_exec(
+                            "UPDATE users SET referrals = referrals + 1, balance = balance + 1 WHERE user_id = ?",
+                            (ref_uid,),
+                            commit=True,
+                            sync_github=True,
+                        )
+                        log_bot_activity("REFERRAL", ref_uid, "", f"referred new user id={uid} (@{uname or 'none'})")
             record_admin_log(f"New user registered: id={uid}, username=@{uname or 'none'}")
             if ADMIN_IDS:
                 tag = f"@{uname}" if uname else "N/A"
@@ -1225,47 +1473,86 @@ if bot is not None:
             reply_markup=admin_inline_menu(),
         )
 
+    def _scalar_count(sql: str, params: tuple[Any, ...] = ()) -> int:
+        try:
+            row = state_exec(sql, params, fetch="one")
+            if row is None:
+                return 0
+            return int(row[0] or 0)
+        except Exception:
+            return 0
+
+    @bot.message_handler(commands=["ping"])
+    def cmd_ping(message: telebot.types.Message) -> None:
+        t0 = time.perf_counter()
+        _scalar_count("SELECT 1")
+        ms = int((time.perf_counter() - t0) * 1000)
+        bot.reply_to(
+            message,
+            f"<b>PONG</b>\n"
+            f"──────────────────────────────\n"
+            f"<pre>"
+            f"LATENCY : {ms} ms\n"
+            f"BUCKETS : {len(HF_BUCKETS)} active\n"
+            f"STATUS  : ONLINE"
+            f"</pre>",
+        )
+
+    @bot.message_handler(commands=["activity"])
+    def cmd_activity(message: telebot.types.Message) -> None:
+        if not is_admin(message.from_user.id):
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        lim = 25
+        if len(parts) == 2 and parts[1].strip().isdigit():
+            lim = max(1, min(50, int(parts[1].strip())))
+        txt = format_activity_logs(limit=lim)
+        bot.send_message(
+            message.chat.id,
+            f"<b>BOT ACTIVITY LOG</b>\n"
+            f"──────────────────────────────\n"
+            f"<pre>{esc(txt)}</pre>",
+        )
+
     @bot.message_handler(commands=["stats"])
     def cmd_stats(message: telebot.types.Message) -> None:
         if not is_admin(message.from_user.id):
             return
-        u_row = state_exec(
-            "SELECT COUNT(*), COALESCE(SUM(searches_count), 0), COALESCE(SUM(premium), 0) FROM users",
-            fetch="one",
-        )
-        b_row = state_exec("SELECT COUNT(*) FROM banned_users", fetch="one")
-        p_row = state_exec("SELECT COUNT(*) FROM protected_targets", fetch="one")
-        c_row = state_exec("SELECT COUNT(*) FROM force_channels", fetch="one")
-        r_row = state_exec("SELECT COUNT(*) FROM redeem_codes", fetch="one")
+        try:
+            total_users = _scalar_count("SELECT COUNT(*) FROM users")
+            total_searches = _scalar_count("SELECT COALESCE(SUM(searches_count), 0) FROM users")
+            prem_users = _scalar_count("SELECT COALESCE(SUM(premium), 0) FROM users")
+            total_refs = _scalar_count("SELECT COALESCE(SUM(referrals), 0) FROM users")
+            banned_cnt = _scalar_count("SELECT COUNT(*) FROM banned_users")
+            prot_cnt = _scalar_count("SELECT COUNT(*) FROM protected_targets")
+            ch_cnt = _scalar_count("SELECT COUNT(*) FROM force_channels")
+            code_cnt = _scalar_count("SELECT COUNT(*) FROM redeem_codes")
+            maint = "ON" if is_maintenance_mode() else "OFF"
+            gh_status = "ACTIVE" if _github_backup_configured() else "DISABLED"
 
-        total_users = u_row[0] if u_row else 0
-        total_searches = u_row[1] if u_row else 0
-        prem_users = u_row[2] if u_row else 0
-        banned_cnt = b_row[0] if b_row else 0
-        prot_cnt = p_row[0] if p_row else 0
-        ch_cnt = c_row[0] if c_row else 0
-        code_cnt = r_row[0] if r_row else 0
-        maint = "ON" if is_maintenance_mode() else "OFF"
-        gh_status = "ACTIVE" if _github_backup_configured() else "DISABLED"
-
-        bot.send_message(
-            message.chat.id,
-            f"<b>SYSTEM TELEMETRY</b>\n"
-            f"──────────────────────────────\n"
-            f"<pre>"
-            f"DATASET ROWS    : {TOTAL_RECORDS:,}\n"
-            f"TOTAL USERS     : {total_users}\n"
-            f"PREMIUM USERS   : {prem_users}\n"
-            f"TOTAL QUERIES   : {total_searches}\n"
-            f"BANNED USERS    : {banned_cnt}\n"
-            f"PROTECTED IDs   : {prot_cnt}\n"
-            f"FORCE CHANNELS  : {ch_cnt}\n"
-            f"REDEEM CODES    : {code_cnt}\n"
-            f"GITHUB BACKUP   : {gh_status}\n"
-            f"LAST GH SYNC    : {_LAST_GITHUB_SYNC}\n"
-            f"MAINTENANCE     : {maint}"
-            f"</pre>",
-        )
+            bot.send_message(
+                message.chat.id,
+                f"<b>SYSTEM TELEMETRY</b>\n"
+                f"──────────────────────────────\n"
+                f"<pre>"
+                f"DATASET ROWS    : {TOTAL_RECORDS:,}\n"
+                f"BUCKETS         : {len(HF_BUCKETS)}\n"
+                f"TOTAL USERS     : {total_users}\n"
+                f"PREMIUM USERS   : {prem_users}\n"
+                f"TOTAL REFERRALS : {total_refs}\n"
+                f"TOTAL QUERIES   : {total_searches}\n"
+                f"BANNED USERS    : {banned_cnt}\n"
+                f"PROTECTED IDs   : {prot_cnt}\n"
+                f"FORCE CHANNELS  : {ch_cnt}\n"
+                f"REDEEM CODES    : {code_cnt}\n"
+                f"GITHUB BACKUP   : {gh_status}\n"
+                f"LAST GH SYNC    : {_LAST_GITHUB_SYNC}\n"
+                f"MAINTENANCE     : {maint}"
+                f"</pre>",
+            )
+        except Exception as exc:
+            logger.exception("cmd_stats failed")
+            bot.reply_to(message, f"Failed to load stats: <code>{esc(str(exc))}</code>")
 
     @bot.message_handler(commands=["logs"])
     def cmd_logs(message: telebot.types.Message) -> None:
@@ -1798,26 +2085,236 @@ if bot is not None:
                 f"<code>/protect &lt;number&gt; [note]</code> | <code>/unprotect &lt;number&gt;</code>",
             )
 
-        elif data == "adm:cmds" and is_admin(uid):
+        elif data == "act:refer":
+            b_uname = _get_bot_username()
+            ref_link = f"https://t.me/{b_uname}?start={uid}" if b_uname else f"User ID: <code>{uid}</code>"
+            u_rec, _ = get_or_create_user(uid)
             bot.send_message(
                 chat_id,
-                "<b>ADMIN COMMAND REFERENCE</b>\n"
+                f"<b>REFER & EARN</b>\n"
+                f"──────────────────────────────\n"
+                f"<b>Total Referrals</b> : <code>{u_rec.get('referrals', 0)}</code>\n"
+                f"<b>Invite Link</b>     : <code>{esc(ref_link)}</code>",
+            )
+
+        elif data == "act:premium":
+            u_rec, _ = get_or_create_user(uid)
+            tier = "ACTIVE" if (u_rec.get("premium") or is_admin(uid)) else "STANDARD"
+            bot.send_message(
+                chat_id,
+                f"<b>PREMIUM MEMBERSHIP</b>\n"
+                f"──────────────────────────────\n"
+                f"<b>Current Tier</b> : <code>{tier}</code>\n"
+                f"Contact an administrator to upgrade or manage credits.",
+            )
+
+        elif data == "act:contact_admin":
+            bot.send_message(
+                chat_id,
+                "<b>CONTACT ADMINISTRATOR</b>\n"
                 "──────────────────────────────\n"
-                "• <code>/setpremium &lt;uid&gt; &lt;on|off&gt;</code>\n"
-                "• <code>/addcredits &lt;uid&gt; &lt;amt&gt;</code>\n"
-                "• <code>/removecredits &lt;uid&gt; &lt;amt&gt;</code>\n"
-                "• <code>/gencode &lt;CODE&gt; &lt;CREDITS&gt; &lt;USES&gt;</code>\n"
-                "• <code>/protect &lt;number&gt; [note]</code>\n"
-                "• <code>/unprotect &lt;number&gt;</code>\n"
-                "• <code>/addchannel &lt;@channel&gt;</code>\n"
-                "• <code>/delchannel &lt;@channel&gt;</code>\n"
-                "• <code>/ban &lt;uid&gt; [reason]</code>\n"
-                "• <code>/unban &lt;uid&gt;</code>\n"
-                "• <code>/logs [count]</code> | <code>/syncdb</code>\n"
-                "• <code>/broadcast</code> | <code>/maintenance &lt;on|off&gt;</code>",
+                "Use <b>🎟 Redeem Code</b> if you have a voucher or reach out to your bot administrator.",
+            )
+
+        elif data in {"act:ping", "adm:ping"}:
+            t0 = time.perf_counter()
+            state_exec("SELECT 1", fetch="one")
+            ms = int((time.perf_counter() - t0) * 1000)
+            bot.send_message(
+                chat_id,
+                f"<b>PONG</b>\n"
+                f"──────────────────────────────\n"
+                f"<pre>"
+                f"LATENCY : {ms} ms\n"
+                f"BUCKETS : {', '.join(HF_BUCKETS)}\n"
+                f"STATUS  : ONLINE"
+                f"</pre>",
+            )
+
+        elif data == "adm:activity" and is_admin(uid):
+            txt = format_activity_logs(limit=25)
+            bot.send_message(
+                chat_id,
+                f"<b>BOT ACTIVITY LOG</b>\n"
+                f"──────────────────────────────\n"
+                f"<pre>{esc(txt)}</pre>",
+            )
+
+        elif data == "adm:ui_addcr" and is_admin(uid):
+            msg = bot.send_message(
+                chat_id,
+                "<b>ADD USER CREDITS</b>\n"
+                "──────────────────────────────\n"
+                "Send: <code>&lt;user_id&gt; &lt;amount&gt;</code>",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            bot.register_next_step_handler(msg, _step_adm_add_credits)
+
+        elif data == "adm:ui_remcr" and is_admin(uid):
+            msg = bot.send_message(
+                chat_id,
+                "<b>REMOVE USER CREDITS</b>\n"
+                "──────────────────────────────\n"
+                "Send: <code>&lt;user_id&gt; &lt;amount&gt;</code>",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            bot.register_next_step_handler(msg, _step_adm_rem_credits)
+
+        elif data == "adm:ui_prem" and is_admin(uid):
+            msg = bot.send_message(
+                chat_id,
+                "<b>SET PREMIUM STATUS</b>\n"
+                "──────────────────────────────\n"
+                "Send: <code>&lt;user_id&gt; &lt;on|off&gt;</code>",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            bot.register_next_step_handler(msg, _step_adm_set_prem)
+
+        elif data == "adm:ui_code" and is_admin(uid):
+            msg = bot.send_message(
+                chat_id,
+                "<b>GENERATE VOUCHER CODE</b>\n"
+                "──────────────────────────────\n"
+                "Send: <code>&lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;</code>",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            bot.register_next_step_handler(msg, _step_adm_gen_code)
+
+        elif data == "adm:ui_ban" and is_admin(uid):
+            msg = bot.send_message(
+                chat_id,
+                "<b>BAN USER</b>\n"
+                "──────────────────────────────\n"
+                "Send: <code>&lt;user_id&gt; [reason]</code>",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            bot.register_next_step_handler(msg, _step_adm_ban)
+
+        elif data == "adm:ui_unban" and is_admin(uid):
+            msg = bot.send_message(
+                chat_id,
+                "<b>UNBAN USER</b>\n"
+                "──────────────────────────────\n"
+                "Send: <code>&lt;user_id&gt;</code>",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            bot.register_next_step_handler(msg, _step_adm_unban)
+
+        elif data == "adm:ui_maint" and is_admin(uid):
+            next_state = not is_maintenance_mode()
+            set_maintenance_mode(next_state)
+            record_admin_log(f"Admin {uid} toggled maintenance={next_state}")
+            bot.send_message(
+                chat_id,
+                f"Maintenance mode set to: <b>{'ON' if next_state else 'OFF'}</b>",
+                reply_markup=admin_inline_menu(),
             )
 
     # ── Step Handlers & Core Lookup Execution ────────────────────────────────
+    def _step_adm_add_credits(message: telebot.types.Message) -> None:
+        uid = message.from_user.id
+        if not is_admin(uid):
+            return
+        txt = (message.text or "").strip()
+        if txt == BTN_CANCEL:
+            bot.send_message(message.chat.id, "Cancelled.", reply_markup=main_reply_keyboard(uid))
+            return
+        parts = txt.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].lstrip("-").isdigit():
+            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;user_id&gt; &lt;amount&gt;</code>", reply_markup=admin_inline_menu())
+            return
+        new_bal = update_balance(int(parts[0]), int(parts[1]))
+        bot.send_message(message.chat.id, f"Updated user <code>{parts[0]}</code> balance -> <code>{new_bal}</code>", reply_markup=admin_inline_menu())
+
+    def _step_adm_rem_credits(message: telebot.types.Message) -> None:
+        uid = message.from_user.id
+        if not is_admin(uid):
+            return
+        txt = (message.text or "").strip()
+        if txt == BTN_CANCEL:
+            bot.send_message(message.chat.id, "Cancelled.", reply_markup=main_reply_keyboard(uid))
+            return
+        parts = txt.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;user_id&gt; &lt;amount&gt;</code>", reply_markup=admin_inline_menu())
+            return
+        new_bal = update_balance(int(parts[0]), -int(parts[1]))
+        bot.send_message(message.chat.id, f"Deducted <code>{parts[1]}</code> from <code>{parts[0]}</code> -> balance <code>{new_bal}</code>", reply_markup=admin_inline_menu())
+
+    def _step_adm_set_prem(message: telebot.types.Message) -> None:
+        uid = message.from_user.id
+        if not is_admin(uid):
+            return
+        txt = (message.text or "").strip()
+        if txt == BTN_CANCEL:
+            bot.send_message(message.chat.id, "Cancelled.", reply_markup=main_reply_keyboard(uid))
+            return
+        parts = txt.split()
+        if len(parts) != 2 or not parts[0].isdigit() or parts[1].lower() not in {"on", "off", "1", "0"}:
+            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;user_id&gt; &lt;on|off&gt;</code>", reply_markup=admin_inline_menu())
+            return
+        en = parts[1].lower() in {"on", "1"}
+        set_premium_status(int(parts[0]), en)
+        bot.send_message(message.chat.id, f"User <code>{parts[0]}</code> premium -> <code>{'ACTIVE' if en else 'STANDARD'}</code>", reply_markup=admin_inline_menu())
+
+    def _step_adm_gen_code(message: telebot.types.Message) -> None:
+        uid = message.from_user.id
+        if not is_admin(uid):
+            return
+        txt = (message.text or "").strip()
+        if txt == BTN_CANCEL:
+            bot.send_message(message.chat.id, "Cancelled.", reply_markup=main_reply_keyboard(uid))
+            return
+        parts = txt.split()
+        if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;</code>", reply_markup=admin_inline_menu())
+            return
+        code = parts[0].upper()
+        credits = int(parts[1])
+        lim = int(parts[2])
+        state_exec(
+            "INSERT INTO redeem_codes (code, credits, limit_total, used_count) VALUES (?, ?, ?, 0) ON CONFLICT(code) DO UPDATE SET credits = excluded.credits, limit_total = excluded.limit_total, used_count = 0",
+            (code, credits, lim),
+            commit=True,
+            sync_github=True,
+        )
+        bot.send_message(message.chat.id, f"Voucher <code>{esc(code)}</code> created (+{credits} cr, {lim} uses).", reply_markup=admin_inline_menu())
+
+    def _step_adm_ban(message: telebot.types.Message) -> None:
+        uid = message.from_user.id
+        if not is_admin(uid):
+            return
+        txt = (message.text or "").strip()
+        if txt == BTN_CANCEL:
+            bot.send_message(message.chat.id, "Cancelled.", reply_markup=main_reply_keyboard(uid))
+            return
+        parts = txt.split(maxsplit=1)
+        if not parts[0].isdigit() or is_admin(int(parts[0])):
+            bot.send_message(message.chat.id, "Invalid user ID.", reply_markup=admin_inline_menu())
+            return
+        reason = parts[1].strip() if len(parts) > 1 else "Administrative action"
+        state_exec(
+            "INSERT INTO banned_users (user_id, reason, banned_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET reason = excluded.reason, banned_at = excluded.banned_at",
+            (int(parts[0]), reason, int(time.time())),
+            commit=True,
+            sync_github=True,
+        )
+        bot.send_message(message.chat.id, f"Banned user <code>{parts[0]}</code>.", reply_markup=admin_inline_menu())
+
+    def _step_adm_unban(message: telebot.types.Message) -> None:
+        uid = message.from_user.id
+        if not is_admin(uid):
+            return
+        txt = (message.text or "").strip()
+        if txt == BTN_CANCEL:
+            bot.send_message(message.chat.id, "Cancelled.", reply_markup=main_reply_keyboard(uid))
+            return
+        if not txt.isdigit():
+            bot.send_message(message.chat.id, "Send a valid numeric user ID.", reply_markup=admin_inline_menu())
+            return
+        state_exec("DELETE FROM banned_users WHERE user_id = ?", (int(txt),), commit=True, sync_github=True)
+        bot.send_message(message.chat.id, f"Unbanned user <code>{txt}</code>.", reply_markup=admin_inline_menu())
+
     def _step_phone_search(message: telebot.types.Message) -> None:
         uid = message.from_user.id
         text = (message.text or "").strip()
@@ -1977,6 +2474,9 @@ if bot is not None:
             rem = "UNLIMITED" if is_admin(uid) else str(user["balance"])
 
         increment_search_stat(uid)
+        u_meta = state_exec("SELECT username FROM users WHERE user_id = ?", (uid,), fetch="one")
+        u_name_log = (u_meta["username"] if u_meta else "") or ""
+        log_bot_activity("SEARCH_PHONE", uid, u_name_log, f"searched phone {digits} ({len(results)} matches)")
         report = format_search_report("MOBILE NUMBER", digits, results, elapsed_ms, rem)
 
         try:
@@ -2140,6 +2640,7 @@ def _configure_bot_commands() -> None:
                 telebot.types.BotCommand("aadhaar", "Search by 12-digit Aadhaar number"),
                 telebot.types.BotCommand("profile", "View profile, tier & credits"),
                 telebot.types.BotCommand("redeem", "Redeem a credit voucher code"),
+                telebot.types.BotCommand("ping", "Check bot latency & bucket status"),
                 telebot.types.BotCommand("help", "View command reference"),
             ]
         )
@@ -2232,6 +2733,7 @@ def root() -> dict[str, Any]:
     return {
         "app": "ICMR + HITEK Search API",
         "records": TOTAL_RECORDS,
+        "bucket": HF_BUCKET_ID,
         "indexes": {
             "phone": _idx_ready("phone"),
             "aadhar": _idx_ready("aadhar"),
@@ -2256,6 +2758,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "uptime_ready": True,
         "raw_database_required": False,
+        "bucket": HF_BUCKET_ID,
         "indexes": {
             "phone": _idx_ready("phone"),
             "aadhar": _idx_ready("aadhar"),
@@ -2424,7 +2927,7 @@ def search_aadhaar_ui(aadhar: str, limit: int) -> str:
 
 
 def build_ui() -> gr.Blocks:
-    with gr.Blocks(title="ICMR + HITEK Search", theme=gr.themes.Soft()) as demo:
+    with gr.Blocks(title="ICMR + HITEK Search") as demo:
         gr.Markdown("# ICMR + HITEK Search Portal")
         gr.Markdown("Query **2.5 billion** records directly from HuggingFace remote Parquet indexes.")
 
@@ -2477,4 +2980,7 @@ def build_ui() -> gr.Blocks:
 
 
 demo = build_ui()
-app = gr.mount_gradio_app(fastapi_app, demo, path="/")
+try:
+    app = gr.mount_gradio_app(fastapi_app, demo, path="/", theme=gr.themes.Soft())
+except TypeError:
+    app = gr.mount_gradio_app(fastapi_app, demo, path="/")
