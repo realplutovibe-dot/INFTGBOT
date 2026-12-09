@@ -138,21 +138,34 @@ def _idx_ready(kind: str) -> bool:
     return kind in REMOTE_INDEXES and bool(REMOTE_INDEXES[kind])
 
 
+_LAST_INDEX_ERROR: str = ""
+
+
 def _new_conn() -> duckdb.DuckDBPyConnection:
+    global _LAST_INDEX_ERROR
+    os.makedirs("/tmp/duckdb_extensions", exist_ok=True)
     con = duckdb.connect()
     con.execute("SET home_directory='/tmp'")
     con.execute("SET extension_directory='/tmp/duckdb_extensions'")
-    con.execute("INSTALL parquet; LOAD parquet;")
-    con.execute("INSTALL httpfs; LOAD httpfs;")
+    con.execute("SET enable_external_access=true")
+    try:
+        con.execute("LOAD parquet;")
+    except Exception:
+        con.execute("INSTALL parquet; LOAD parquet;")
+    try:
+        con.execute("LOAD httpfs;")
+    except Exception:
+        con.execute("INSTALL httpfs; LOAD httpfs;")
 
     for kind, urls in REMOTE_INDEXES.items():
         view_name = f"people_{kind}"
         quoted_urls = ", ".join(f"'{u.replace(chr(39), chr(39) * 2)}'" for u in urls)
         con.execute(
-            f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet([{quoted_urls}])"
+            f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet([{quoted_urls}], union_by_name=true)"
         )
 
     con.execute(f"SET threads = {THREADS_PER_CONN}")
+    _LAST_INDEX_ERROR = ""
     return con
 
 
@@ -1943,10 +1956,13 @@ if bot is not None:
         t0 = time.perf_counter()
         try:
             res = _search_phone_index(digits, limit=TG_RESULTS_LIMIT)
-        except Exception:
+        except Exception as exc:
+            global _LAST_INDEX_ERROR
+            _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Phone index query failed for %s", digits)
+            err_detail = f"\n<b>Reason:</b> <code>{esc(_LAST_INDEX_ERROR)}</code>" if is_admin(uid) else ""
             bot.edit_message_text(
-                "<b>QUERY FAILED</b>\n──────────────────────────────\nAn internal error occurred while querying the index.",
+                f"<b>QUERY FAILED</b>\n──────────────────────────────\nAn internal error occurred while querying the index.{err_detail}",
                 chat_id,
                 status_msg.message_id,
             )
@@ -2018,10 +2034,12 @@ if bot is not None:
         t0 = time.perf_counter()
         try:
             res = _search_aadhar_index(digits, limit=TG_RESULTS_LIMIT)
-        except Exception:
+        except Exception as exc:
+            _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Aadhaar index query failed")
+            err_detail = f"\n<b>Reason:</b> <code>{esc(_LAST_INDEX_ERROR)}</code>" if is_admin(uid) else ""
             bot.edit_message_text(
-                "<b>QUERY FAILED</b>\n──────────────────────────────\nAn internal error occurred while querying the index.",
+                f"<b>QUERY FAILED</b>\n──────────────────────────────\nAn internal error occurred while querying the index.{err_detail}",
                 chat_id,
                 status_msg.message_id,
             )
@@ -2245,6 +2263,7 @@ def health() -> dict[str, Any]:
         "telegram_active": bot is not None,
         "github_backup_enabled": _github_backup_configured(),
         "last_github_sync": _LAST_GITHUB_SYNC,
+        "last_index_error": _LAST_INDEX_ERROR,
         "index_source": INDEX_SOURCE,
     }
 
