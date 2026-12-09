@@ -1,0 +1,50 @@
+services:
+  - type: web
+    name: icmr-hitek-search-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python hosting.py
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_USERNAME
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: FORCE_CHANNELS
+        value: ""
+      - key: DEFAULT_SIGNUP_CREDITS
+        value: "3"
+      - key: TG_RESULTS_LIMIT
+        value: "3"
+      - key: BOT_STATE_DB
+        value: /tmp/bot_state.sqlite3
+      - key: ICMR_HF_INDEX_BASE
+        value: https://huggingface.co/datasets/Kzr0xx/icrm-hitek-full-db-mixed/resolve/main
+      - key: ICMR_INDEX_SOURCE
+        value: remote
+      - key: ICMR_PARALLEL
+        value: "2"
+      - key: ICMR_THREADS_PER_CONN
+        value: "2"
+      - key: GITHUB_BACKUP_ENABLED
+        value: "true"
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_BACKUP_REPO
+        sync: false
+      - key: GITHUB_BACKUP_BRANCH
+        value: main
+      - key: GITHUB_BACKUP_PATH
+        value: backups/bot_state.sqlite3
+      - key: GITHUB_BACKUP_DEBOUNCE_SECONDS
+        value: "10"
+      - key: PING_INTERVAL_SECONDS
+        value: "120"
+      - key: UPTIME_PING_URL
+        sync: false
+      - key: LOG_LEVEL
+        value: INFO
