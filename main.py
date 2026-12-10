@@ -1136,18 +1136,31 @@ def _safe_delete_msg(chat_id: int, message_id: int | None) -> None:
         pass
 
 
-# ── Smooth Realistic Progress Bar (Never Stalls at 80%, Always Completes) ──
-def _render_smooth_bar(pct: int, stage_text: str, query_val: str) -> str:
+# ── Realistic Persistent Progress Bar (Never Deleted, Smoothly Advances) ───
+def _render_smooth_bar(
+    pct: int,
+    stage_text: str,
+    query_val: str,
+    shards_scanned: int = 0,
+    shards_total: int = 0,
+    elapsed_sec: float = 0.0,
+) -> str:
     clamped = max(0, min(100, pct))
     width = 16
     filled = round((clamped / 100) * width)
     bar = "▰" * filled + "▱" * (width - filled)
+    shard_line = (
+        f"\n<b>🗂 Shards</b>   │ {shards_scanned}/{shards_total} scanned ({elapsed_sec:.1f}s)"
+        if shards_total > 0
+        else f"\n<b>⏱ Elapsed</b>  │ {elapsed_sec:.1f}s"
+    )
     return (
         f"<b>⚡ SEARCHING INDEX</b>\n"
         f"<blockquote>"
         f"<b>🎯 Target</b>   │ {esc(query_val)}\n"
         f"<b>📊 Progress</b> │ {bar} <b>{clamped}%</b>\n"
         f"<b>🔄 Stage</b>    │ <i>{esc(stage_text)}</i>"
+        f"{shard_line}"
         f"</blockquote>"
     )
 
@@ -1157,27 +1170,37 @@ def _run_lookup_with_live_progress(
     query_val: str,
     search_fn,
     limit: int,
+    total_shards: int = 0,
 ) -> tuple[dict[str, Any], int, Any]:
     status_msg = None
     if bot is not None:
         try:
             status_msg = bot.send_message(
                 chat_id,
-                _render_smooth_bar(8, "Initializing query session...", query_val),
+                _render_smooth_bar(
+                    pct=6,
+                    stage_text="Initializing shard query pipeline...",
+                    query_val=query_val,
+                    shards_scanned=0,
+                    shards_total=total_shards,
+                    elapsed_sec=0.0,
+                ),
                 reply_markup=main_reply_keyboard(chat_id),
             )
         except Exception as exc:
             logger.warning("Failed to send initial progress bar message: %s", exc)
             status_msg = None
 
-    # Pace stages smoothly across ~8s so it doesn't hit 91% in 1.2s while shards are still scanning
+    # Realistic multi-stage pacing curve with sub-steps so UI feels live and never jumps abruptly
     stages = [
-        (20, "Connecting to remote buckets..."),
-        (38, "Scanning phone index shards..."),
-        (56, "Matching exact records..."),
-        (74, "Deduplicating & linking fields..."),
-        (88, "Finalizing shard scan..."),
-        (95, "Assembling result columns..."),
+        (16, "Opening DuckDB HTTPFS connection..."),
+        (28, "Reading Parquet row-group metadata..."),
+        (42, "Scanning primary phone/ID shards..."),
+        (56, "Evaluating exact match predicates..."),
+        (70, "Scanning secondary bucket shards..."),
+        (82, "Deduplicating & linking identifiers..."),
+        (91, "Formatting structured record cards..."),
+        (96, "Finalizing response payload..."),
     ]
 
     t0 = time.perf_counter()
@@ -1195,45 +1218,117 @@ def _run_lookup_with_live_progress(
     w_thread = threading.Thread(target=_worker, name="lookup_progress_worker", daemon=True)
     w_thread.start()
 
-    for pct, label in stages:
-        if done_event.wait(timeout=2.20):
+    for idx_stage, (pct, label) in enumerate(stages, 1):
+        if done_event.wait(timeout=1.65):
             break
+        elapsed_now = time.perf_counter() - t0
+        est_shards = (
+            min(total_shards, max(1, round((idx_stage / len(stages)) * total_shards)))
+            if total_shards > 0
+            else 0
+        )
         if bot is not None and status_msg is not None:
             try:
                 bot.edit_message_text(
-                    _render_smooth_bar(pct, label, query_val),
+                    _render_smooth_bar(
+                        pct=pct,
+                        stage_text=label,
+                        query_val=query_val,
+                        shards_scanned=est_shards,
+                        shards_total=total_shards,
+                        elapsed_sec=elapsed_now,
+                    ),
                     chat_id,
                     status_msg.message_id,
                 )
             except Exception:
                 pass
 
-    # Cap waiting on progress updates so we don't hang indefinitely if a remote shard stalls
-    hard_wait_sec = min(18.5, SEARCH_TIME_BUDGET_SECONDS + 2.5)
+    # Gently tick elapsed time while waiting on remaining shards without deleting the bar
+    hard_wait_sec = min(22.0, SEARCH_TIME_BUDGET_SECONDS + 4.0)
+    tick_pct = 96
     while not done_event.is_set():
-        if done_event.wait(timeout=0.5):
+        if done_event.wait(timeout=1.25):
             break
-        if (time.perf_counter() - t0) >= hard_wait_sec:
+        elapsed_now = time.perf_counter() - t0
+        if tick_pct < 99:
+            tick_pct += 1
+        if bot is not None and status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    _render_smooth_bar(
+                        pct=tick_pct,
+                        stage_text="Completing remaining shard scans...",
+                        query_val=query_val,
+                        shards_scanned=total_shards if total_shards > 0 else 0,
+                        shards_total=total_shards,
+                        elapsed_sec=elapsed_now,
+                    ),
+                    chat_id,
+                    status_msg.message_id,
+                )
+            except Exception:
+                pass
+        if elapsed_now >= hard_wait_sec:
             logger.warning("Lookup progress exceeded hard wait %.1fs for %s", hard_wait_sec, query_val)
             break
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     if "exc" in outcome:
-        _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
+        # Keep the progress bar message in place and show failure state rather than deleting it
+        if bot is not None and status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    _render_smooth_bar(
+                        pct=100,
+                        stage_text="Query interrupted by error.",
+                        query_val=query_val,
+                        shards_scanned=0,
+                        shards_total=total_shards,
+                        elapsed_sec=elapsed_ms / 1000.0,
+                    ),
+                    chat_id,
+                    status_msg.message_id,
+                )
+            except Exception:
+                pass
         raise outcome["exc"]
 
     if "data" not in outcome:
-        _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
+        if bot is not None and status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    _render_smooth_bar(
+                        pct=100,
+                        stage_text="Timed out waiting for remote shards.",
+                        query_val=query_val,
+                        shards_scanned=0,
+                        shards_total=total_shards,
+                        elapsed_sec=elapsed_ms / 1000.0,
+                    ),
+                    chat_id,
+                    status_msg.message_id,
+                )
+            except Exception:
+                pass
         raise TimeoutError(f"Lookup timed out after {elapsed_ms} ms")
 
     if bot is not None and status_msg is not None:
         try:
             bot.edit_message_text(
-                _render_smooth_bar(100, "Lookup finished.", query_val),
+                _render_smooth_bar(
+                    pct=100,
+                    stage_text="Scan complete — rendering results.",
+                    query_val=query_val,
+                    shards_scanned=total_shards if total_shards > 0 else 0,
+                    shards_total=total_shards,
+                    elapsed_sec=elapsed_ms / 1000.0,
+                ),
                 chat_id,
                 status_msg.message_id,
             )
+            time.sleep(0.25)
         except Exception:
             pass
 
@@ -2975,8 +3070,7 @@ if bot is not None:
                 )
                 return
             except Exception as exc:
-                logger.debug("Could not edit progress message with report, falling back to delete+send: %s", exc)
-                _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
+                logger.debug("Could not edit progress message with report, sending new message while keeping bar: %s", exc)
 
         bot.send_message(
             chat_id,
@@ -3031,19 +3125,20 @@ if bot is not None:
             )
             return
 
+        total_shards = len(REMOTE_INDEXES.get("phone") or [])
         try:
             res, elapsed_ms, status_msg = _run_lookup_with_live_progress(
                 chat_id=chat_id,
                 query_val=digits,
                 search_fn=_search_phone_index,
                 limit=TG_RESULTS_LIMIT,
+                total_shards=total_shards,
             )
         except Exception as exc:
             global _LAST_INDEX_ERROR
             _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Phone index query failed for %s", digits)
             err_detail = f"\n<blockquote><b>Reason</b> │ {esc(_LAST_INDEX_ERROR)}</blockquote>" if is_admin(uid) else ""
-            _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
             bot.send_message(
                 chat_id,
                 f"<b>⚠️ QUERY FAILED</b>\n<blockquote>An error occurred while querying the phone index.</blockquote>{err_detail}",
@@ -3108,19 +3203,20 @@ if bot is not None:
             )
             return
 
+        total_shards = len(REMOTE_INDEXES.get("aadhar") or [])
         try:
             res, elapsed_ms, status_msg = _run_lookup_with_live_progress(
                 chat_id=chat_id,
                 query_val=digits,
                 search_fn=_search_aadhar_index,
                 limit=TG_RESULTS_LIMIT,
+                total_shards=total_shards,
             )
         except Exception as exc:
             global _LAST_INDEX_ERROR
             _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Aadhaar index query failed")
             err_detail = f"\n<blockquote><b>Reason</b> │ {esc(_LAST_INDEX_ERROR)}</blockquote>" if is_admin(uid) else ""
-            _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
             bot.send_message(
                 chat_id,
                 f"<b>⚠️ QUERY FAILED</b>\n<blockquote>An error occurred while querying the Aadhaar index.</blockquote>{err_detail}",
