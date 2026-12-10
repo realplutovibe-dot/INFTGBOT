@@ -130,9 +130,9 @@ APP_PORT = os.environ.get("PORT", "8000")
 DUPLICATE_CAP = 2
 TOTAL_RECORDS = 2_504_793_870
 NUM_INDEX_SHARDS = 7
-SEARCH_TIME_BUDGET_SECONDS = max(8.0, float(os.environ.get("ICMR_SEARCH_BUDGET_SEC", "24.0")))
-SHARD_MAX_RETRIES = max(1, int(os.environ.get("ICMR_SHARD_RETRIES", "2")))
-MAX_CONSECUTIVE_SHARD_ERRORS = max(4, int(os.environ.get("ICMR_MAX_SHARD_ERRORS", "10")))
+SEARCH_TIME_BUDGET_SECONDS = max(8.0, min(18.0, float(os.environ.get("ICMR_SEARCH_BUDGET_SEC", "16.0"))))
+SHARD_MAX_RETRIES = max(0, int(os.environ.get("ICMR_SHARD_RETRIES", "1")))
+MAX_CONSECUTIVE_SHARD_ERRORS = max(4, int(os.environ.get("ICMR_MAX_SHARD_ERRORS", "8")))
 
 BUCKET_PHONE_SHARDS: dict[str, list[str]] = {
     "HiTeckGroup/Hiteckgroop": [
@@ -1168,12 +1168,14 @@ def _run_lookup_with_live_progress(
         except Exception:
             status_msg = None
 
+    # Pace stages smoothly across ~8s so it doesn't hit 91% in 1.2s while shards are still scanning
     stages = [
-        (22, "Connecting to remote buckets..."),
-        (41, "Scanning index shards..."),
-        (59, "Matching exact records..."),
-        (76, "Deduplicating & linking fields..."),
-        (91, "Assembling result columns..."),
+        (20, "Connecting to remote buckets..."),
+        (38, "Scanning phone index shards..."),
+        (56, "Matching exact records..."),
+        (74, "Deduplicating & linking fields..."),
+        (88, "Finalizing shard scan..."),
+        (95, "Assembling result columns..."),
     ]
 
     t0 = time.perf_counter()
@@ -1192,7 +1194,7 @@ def _run_lookup_with_live_progress(
     w_thread.start()
 
     for pct, label in stages:
-        if done_event.wait(timeout=0.30):
+        if done_event.wait(timeout=2.20):
             break
         if bot is not None and status_msg is not None:
             try:
@@ -1204,13 +1206,24 @@ def _run_lookup_with_live_progress(
             except Exception:
                 pass
 
+    # Cap waiting on progress updates so we don't hang indefinitely if a remote shard stalls
+    hard_wait_sec = min(18.5, SEARCH_TIME_BUDGET_SECONDS + 2.5)
     while not done_event.is_set():
-        done_event.wait(timeout=0.20)
+        if done_event.wait(timeout=0.5):
+            break
+        if (time.perf_counter() - t0) >= hard_wait_sec:
+            logger.warning("Lookup progress exceeded hard wait %.1fs for %s", hard_wait_sec, query_val)
+            break
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     if "exc" in outcome:
+        _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
         raise outcome["exc"]
+
+    if "data" not in outcome:
+        _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
+        raise TimeoutError(f"Lookup timed out after {elapsed_ms} ms")
 
     if bot is not None and status_msg is not None:
         try:
@@ -2945,6 +2958,32 @@ if bot is not None:
             reply_markup=main_reply_keyboard(uid),
         )
 
+def _deliver_search_report(
+    chat_id: int,
+    status_msg: Any,
+    report: str,
+    reply_markup: Any,
+) -> None:
+    safe_report = report if len(report) <= 4000 else report[:3950] + "\n...<i>(truncated)</i>"
+    if status_msg is not None:
+        try:
+            bot.edit_message_text(
+                safe_report,
+                chat_id,
+                status_msg.message_id,
+                reply_markup=reply_markup,
+            )
+            return
+        except Exception as exc:
+            logger.debug("Could not edit progress message with report, falling back to delete+send: %s", exc)
+            _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
+
+    bot.send_message(
+        chat_id,
+        safe_report,
+        reply_markup=reply_markup,
+    )
+
     def _execute_phone_lookup(uid: int, chat_id: int, raw_input: str) -> None:
         if not _guard_access(uid, chat_id):
             return
@@ -3004,6 +3043,7 @@ if bot is not None:
             _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Phone index query failed for %s", digits)
             err_detail = f"\n<blockquote><b>Reason</b> │ {esc(_LAST_INDEX_ERROR)}</blockquote>" if is_admin(uid) else ""
+            _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
             bot.send_message(
                 chat_id,
                 f"<b>⚠️ QUERY FAILED</b>\n<blockquote>An error occurred while querying the phone index.</blockquote>{err_detail}",
@@ -3022,23 +3062,7 @@ if bot is not None:
         log_bot_activity("SEARCH_PHONE", uid, u_name_log, f"searched phone {digits} ({len(results)} matches)")
         report = format_search_report("INDIAN NUMBER", digits, results, elapsed_ms, rem)
 
-        if status_msg is not None:
-            try:
-                bot.edit_message_text(
-                    report,
-                    chat_id,
-                    status_msg.message_id,
-                    reply_markup=lookup_followup_inline(is_admin(uid)),
-                )
-                return
-            except Exception:
-                pass
-
-        bot.send_message(
-            chat_id,
-            report,
-            reply_markup=lookup_followup_inline(is_admin(uid)),
-        )
+        _deliver_search_report(chat_id, status_msg, report, lookup_followup_inline(is_admin(uid)))
 
     def _execute_aadhaar_lookup(uid: int, chat_id: int, raw_input: str) -> None:
         if not _guard_access(uid, chat_id):
@@ -3096,6 +3120,7 @@ if bot is not None:
             _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Aadhaar index query failed")
             err_detail = f"\n<blockquote><b>Reason</b> │ {esc(_LAST_INDEX_ERROR)}</blockquote>" if is_admin(uid) else ""
+            _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
             bot.send_message(
                 chat_id,
                 f"<b>⚠️ QUERY FAILED</b>\n<blockquote>An error occurred while querying the Aadhaar index.</blockquote>{err_detail}",
@@ -3114,23 +3139,7 @@ if bot is not None:
         log_bot_activity("SEARCH_AADHAAR", uid, u_name_log, f"searched aadhaar {digits} ({len(results)} matches)")
         report = format_search_report("AADHAAR LOOKUP", digits, results, elapsed_ms, rem)
 
-        if status_msg is not None:
-            try:
-                bot.edit_message_text(
-                    report,
-                    chat_id,
-                    status_msg.message_id,
-                    reply_markup=lookup_followup_inline(is_admin(uid)),
-                )
-                return
-            except Exception:
-                pass
-
-        bot.send_message(
-            chat_id,
-            report,
-            reply_markup=lookup_followup_inline(is_admin(uid)),
-        )
+        _deliver_search_report(chat_id, status_msg, report, lookup_followup_inline(is_admin(uid)))
 
     @bot.message_handler(func=lambda m: True)
     def handle_text_menu(message: telebot.types.Message) -> None:
