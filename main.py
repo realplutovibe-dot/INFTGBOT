@@ -123,7 +123,6 @@ HF_INDEX_BASE = os.environ.get(
 ).rstrip("/")
 INDEX_SOURCE = os.environ.get("ICMR_INDEX_SOURCE", "multi-bucket").strip().lower()
 
-# Keep free-tier Render resource footprint tight (low RAM, low concurrent threads)
 PARALLELISM = max(1, min(2, int(os.environ.get("ICMR_PARALLEL", "1"))))
 THREADS_PER_CONN = max(1, min(2, int(os.environ.get("ICMR_THREADS_PER_CONN", "1"))))
 APP_PORT = os.environ.get("PORT", "8000")
@@ -184,7 +183,6 @@ REMOTE_INDEXES: dict[str, list[str]] = {
     ],
 }
 
-# Telegram & Bot State Configuration (Zero Hardcoded Secrets/Channels/Usernames)
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
 DEFAULT_CHANNELS_RAW = os.environ.get("FORCE_CHANNELS", "").strip()
@@ -197,7 +195,6 @@ DEFAULT_SIGNUP_CREDITS = max(0, int(os.environ.get("DEFAULT_SIGNUP_CREDITS", "5"
 TG_RESULTS_LIMIT = max(1, min(10, int(os.environ.get("TG_RESULTS_LIMIT", "3"))))
 STATE_DB_PATH = os.environ.get("BOT_STATE_DB", "/tmp/bot_state.sqlite3").strip()
 
-# Separate GitHub Auto-Backup Configuration
 GITHUB_BACKUP_ENABLED = os.environ.get("GITHUB_BACKUP_ENABLED", "false").strip().lower() in {
     "1",
     "true",
@@ -238,8 +235,6 @@ def _build_parquet_reader_expr(urls: list[str]) -> str:
 def _new_conn() -> duckdb.DuckDBPyConnection:
     global _LAST_INDEX_ERROR
     os.makedirs("/tmp/duckdb_extensions", exist_ok=True)
-    # Pass enable_external_access=True at creation time (never toggle after database is running)
-    # Cap memory_limit so free-tier Render never OOMs during Parquet metadata/row-group reads
     con = duckdb.connect(
         database=":memory:",
         config={
@@ -257,7 +252,6 @@ def _new_conn() -> duckdb.DuckDBPyConnection:
         except Exception:
             con.execute(f"INSTALL {ext}; LOAD {ext};")
 
-    # Configure resilient HTTP retries/timeouts in DuckDB so cold HuggingFace bucket reads never fail instantly
     for pragma_sql in (
         "SET http_retries = 4;",
         "SET http_retry_wait_ms = 250;",
@@ -291,39 +285,17 @@ def _bucket_label_from_path(path: str) -> str:
     return HF_BUCKET_ID
 
 
-def _query_single_shard_exact(
-    shard_url: str,
-    column_name: str,
-    exact_value: str,
-    shard_limit: int,
-) -> list[dict[str, Any]]:
-    escaped = _escape_sql_literal(exact_value)
-    bucket_name = _bucket_label_from_path(shard_url)
-    quoted_url = _sql_str(shard_url)
-    sql = (
-        f"SELECT *, {_sql_str(bucket_name)} AS dataset_bucket "
-        f"FROM read_parquet({quoted_url}) "
-        f"WHERE TRIM(CAST({column_name} AS VARCHAR)) = '{escaped}' "
-        f"LIMIT {int(shard_limit)}"
+def _escape_sql_literal(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def _escape_like_pattern(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("'", "''")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
     )
-    last_exc: Exception | None = None
-    for attempt in range(SHARD_MAX_RETRIES + 1):
-        try:
-            columns, rows = _query_duckdb_with_retry(sql)
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                item = dict(zip(columns, r))
-                if not item.get("source"):
-                    item["source"] = bucket_name
-                out.append(item)
-            return out
-        except Exception as exc:
-            last_exc = exc
-            if attempt < SHARD_MAX_RETRIES:
-                time.sleep(0.25 * (attempt + 1))
-    if last_exc is not None:
-        raise last_exc
-    return []
 
 
 def _reset_thread_conn(slot: int) -> duckdb.DuckDBPyConnection:
@@ -379,6 +351,41 @@ def _query_duckdb_with_retry(sql: str) -> tuple[list[str], list[tuple[Any, ...]]
             except Exception as retry_exc:
                 raise retry_exc
         raise exc
+
+
+def _query_single_shard_exact(
+    shard_url: str,
+    column_name: str,
+    exact_value: str,
+    shard_limit: int,
+) -> list[dict[str, Any]]:
+    escaped = _escape_sql_literal(exact_value)
+    bucket_name = _bucket_label_from_path(shard_url)
+    quoted_url = _sql_str(shard_url)
+    sql = (
+        f"SELECT *, {_sql_str(bucket_name)} AS dataset_bucket "
+        f"FROM read_parquet({quoted_url}) "
+        f"WHERE TRIM(CAST({column_name} AS VARCHAR)) = '{escaped}' "
+        f"LIMIT {int(shard_limit)}"
+    )
+    last_exc: Exception | None = None
+    for attempt in range(SHARD_MAX_RETRIES + 1):
+        try:
+            columns, rows = _query_duckdb_with_retry(sql)
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(zip(columns, r))
+                if not item.get("source"):
+                    item["source"] = bucket_name
+                out.append(item)
+            return out
+        except Exception as exc:
+            last_exc = exc
+            if attempt < SHARD_MAX_RETRIES:
+                time.sleep(0.25 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+    return []
 
 
 def _warmup_duckdb_connections() -> None:
@@ -444,7 +451,7 @@ def _cap_duplicates(rows: list[dict[str, Any]], limit: int) -> list[dict[str, An
         seen_sigs.add(sig)
         pkey = _person_key(row)
         pcount = seen_persons.get(pkey, 0)
-        if pcount >= 1 and (
+        if pcount >= 1 and output and (
             str(row.get("name") or "").strip().lower() == str(output[-1].get("name") or "").strip().lower()
             and str(row.get("address") or "").strip().lower() == str(output[-1].get("address") or "").strip().lower()
         ):
@@ -456,20 +463,6 @@ def _cap_duplicates(rows: list[dict[str, Any]], limit: int) -> list[dict[str, An
         if len(output) >= safe_limit:
             break
     return output
-
-
-# ── DuckDB Search Engine (Separate Phone & Aadhaar Queries) ──────────────────
-def _escape_sql_literal(value: str) -> str:
-    return value.replace("'", "''")
-
-
-def _escape_like_pattern(value: str) -> str:
-    return (
-        value.replace("\\", "\\\\")
-        .replace("'", "''")
-        .replace("%", "\\%")
-        .replace("_", "\\_")
-    )
 
 
 def _search_phone_index(phone: str, limit: int = 10) -> dict[str, Any]:
@@ -514,7 +507,6 @@ def _search_phone_index(phone: str, limit: int = 10) -> dict[str, Any]:
             consecutive_errors += 1
             shard_errors.append(f"{shard_url.split('/')[-1]}: {type(exc).__name__}")
 
-    # Automatic second-pass recovery if cold HTTPFS startup caused transient misses on first pass
     if not collected and shard_errors:
         _LAST_INDEX_ERROR = "; ".join(shard_errors[:3])
         logger.warning("Phone lookup %s retrying primary shards after transient error: %s", cleaned, _LAST_INDEX_ERROR)
@@ -952,7 +944,7 @@ def state_exec(
     return res
 
 
-# ── Telegram Bot Setup & Resolved Bot Username ───────────────────────────────
+# ── Telegram Bot Setup & Resolved Bot Username (Used ONLY at Result Bottom) ─
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML") if BOT_TOKEN else None
 _RESOLVED_BOT_USERNAME: str = BOT_USERNAME
 
@@ -972,14 +964,6 @@ def _get_bot_username() -> str:
     return ""
 
 
-def _bot_footer_line() -> str:
-    uname = _get_bot_username()
-    if uname:
-        return f"VIA @{uname}"
-    return "VERIFIED SEARCH SERVICE"
-
-
-# ── Bot State Helpers ────────────────────────────────────────────────────────
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
@@ -1152,40 +1136,102 @@ def _safe_delete_msg(chat_id: int, message_id: int | None) -> None:
         pass
 
 
-def _progress_bar_text(label: str, step: int, total: int = 5) -> str:
-    filled = max(1, min(total, step))
-    bar = "█" * filled + "░" * (total - filled)
-    pct = int((filled / total) * 100)
+# ── Smooth Realistic Progress Bar (Never Stalls at 80%, Always Completes) ──
+def _render_smooth_bar(pct: int, stage_text: str, query_val: str) -> str:
+    clamped = max(0, min(100, pct))
+    width = 16
+    filled = round((clamped / 100) * width)
+    bar = "▰" * filled + "▱" * (width - filled)
     return (
-        f"<b>⏳ {esc(label)}</b>\n"
-        f"<pre>[{bar}] {pct}%</pre>"
+        f"<b>⚡ SEARCHING INDEX</b>\n"
+        f"<blockquote>"
+        f"<b>🎯 Target</b>   │ {esc(query_val)}\n"
+        f"<b>📊 Progress</b> │ {bar} <b>{clamped}%</b>\n"
+        f"<b>🔄 Stage</b>    │ <i>{esc(stage_text)}</i>"
+        f"</blockquote>"
     )
 
 
-# ── Unified Professional Panel & Column Renderer ─────────────────────────────
-_DIVIDER = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-_SUB_DIVIDER = "──────────────────────────────"
+def _run_lookup_with_live_progress(
+    chat_id: int,
+    query_val: str,
+    search_fn,
+    limit: int,
+) -> tuple[dict[str, Any], int, Any]:
+    status_msg = None
+    if bot is not None:
+        try:
+            status_msg = bot.send_message(
+                chat_id,
+                _render_smooth_bar(8, "Initializing query session...", query_val),
+            )
+        except Exception:
+            status_msg = None
+
+    stages = [
+        (22, "Connecting to remote buckets..."),
+        (41, "Scanning index shards..."),
+        (59, "Matching exact records..."),
+        (76, "Deduplicating & linking fields..."),
+        (91, "Assembling result columns..."),
+    ]
+
+    t0 = time.perf_counter()
+    done_event = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            outcome["data"] = search_fn(query_val, limit=limit)
+        except Exception as exc:
+            outcome["exc"] = exc
+        finally:
+            done_event.set()
+
+    w_thread = threading.Thread(target=_worker, name="lookup_progress_worker", daemon=True)
+    w_thread.start()
+
+    for pct, label in stages:
+        if done_event.wait(timeout=0.30):
+            break
+        if bot is not None and status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    _render_smooth_bar(pct, label, query_val),
+                    chat_id,
+                    status_msg.message_id,
+                )
+            except Exception:
+                pass
+
+    while not done_event.is_set():
+        done_event.wait(timeout=0.20)
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    if "exc" in outcome:
+        raise outcome["exc"]
+
+    if bot is not None and status_msg is not None:
+        try:
+            bot.edit_message_text(
+                _render_smooth_bar(100, "Lookup finished.", query_val),
+                chat_id,
+                status_msg.message_id,
+            )
+        except Exception:
+            pass
+
+    return outcome.get("data") or {"count": 0, "results": []}, elapsed_ms, status_msg
 
 
-def _kv_table(rows: list[tuple[str, Any]], min_key_width: int = 10) -> str:
-    if not rows:
-        return ""
-    width = max(min_key_width, max(len(str(k)) for k, _ in rows))
-    lines = [f"{str(k):<{width}} : {v}" for k, v in rows]
-    return "<pre>" + esc("\n".join(lines)) + "</pre>"
-
-
-def _two_col_table(
-    left_header: str,
-    right_header: str,
-    pairs: list[tuple[str, str]],
-    col_width: int = 15,
-) -> str:
-    sep = "─" * col_width
-    header = f"{left_header:<{col_width}} │ {right_header:<{col_width}}"
-    rule = f"{sep}─┼─{sep}"
-    body = [f"{l:<{col_width}} │ {r:<{col_width}}" for l, r in pairs]
-    return "<pre>" + esc("\n".join([header, rule, *body])) + "</pre>"
+# ── Rich Boxed & Column Renderer (No Copyable Tags on Non-Result Messages) ─
+def _box_rows(rows: list[tuple[str, str]], col_width: int = 12) -> str:
+    lines = [
+        f"<b>{esc(label):<{col_width}}</b> │ {esc(val)}"
+        for label, val in rows
+    ]
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
 
 
 def render_panel(
@@ -1195,32 +1241,26 @@ def render_panel(
     kv_rows: list[tuple[str, Any]] | None = None,
     body_html: str = "",
     note_html: str = "",
-    include_footer: bool = False,
 ) -> str:
-    parts: list[str] = [
-        f"<b>{esc(badge)}  {esc(title)}</b>",
-        _DIVIDER,
-    ]
+    parts: list[str] = [f"<b>{esc(badge)} {esc(title)}</b>"]
     if subtitle:
         parts.append(subtitle)
     if kv_rows:
-        parts.append(_kv_table(kv_rows))
+        parts.append(_box_rows([(str(k), str(v)) for k, v in kv_rows]))
     if body_html:
         parts.append(body_html)
     if note_html:
         parts.append(f"<blockquote>{note_html}</blockquote>")
-    if include_footer:
-        parts.append(f"{_SUB_DIVIDER}\n<b>{_bot_footer_line()}</b>")
     return "\n".join(parts)
 
 
-# ── Keyboards (Professional In-Chat Inline Buttons + Clean Reply Menu) ──────
-BTN_PHONE_SEARCH = "📱 Phone Lookup"
-BTN_AADHAR_SEARCH = "🆔 Aadhaar Lookup"
+# ── In-Chat Buttons Matching Reference Layout ──────────────────────────────
+BTN_PHONE_SEARCH = "📞 Indian Number"
+BTN_AADHAR_SEARCH = "🪪 Aadhaar Lookup"
 BTN_PROFILE = "👤 My Profile"
 BTN_REDEEM = "🎟 Redeem Code"
-BTN_HELP = "📘 Guide"
-BTN_ADMIN_MENU = "⚙️ Admin Console"
+BTN_HELP = "📋 Help"
+BTN_ADMIN_MENU = "⚙️ Admin Panel"
 BTN_CANCEL = "✖ Cancel"
 
 
@@ -1273,30 +1313,29 @@ def _btn(
 def quick_services_inline(is_user_admin: bool = False) -> telebot.types.InlineKeyboardMarkup:
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        _btn("▸ Phone Lookup", callback_data="act:phone", style="primary"),
-        _btn("▸ Aadhaar Lookup", callback_data="act:aadhar", style="primary"),
+        _btn("📞 Indian Number", callback_data="act:phone", style="primary"),
+        _btn("🪪 Aadhaar Lookup", callback_data="act:aadhar", style="primary"),
     )
     kb.add(
-        _btn("◉ My Profile", callback_data="act:profile"),
-        _btn("◈ Credits", callback_data="act:balance"),
+        _btn("📋 All Services (A-Z)", callback_data="act:all_services", style="primary"),
+        _btn("👤 My Profile", callback_data="act:profile"),
     )
     kb.add(
-        _btn("❖ Referrals", callback_data="act:refer"),
-        _btn("✦ Premium", callback_data="act:premium", style="success"),
+        _btn("💰 My Credits", callback_data="act:balance"),
+        _btn("🎁 Refer & Earn", callback_data="act:refer", style="primary"),
     )
     kb.add(
-        _btn("🎟 Redeem Code", callback_data="act:redeem"),
-        _btn("📘 Guide", callback_data="act:help"),
+        _btn("👑 Premium", callback_data="act:premium"),
+        _btn("🎟 Redeem Code", callback_data="act:redeem", style="primary"),
+    )
+    kb.add(
+        _btn("📋 Help", callback_data="act:help", style="primary"),
+        _btn("💬 Contact Admin", callback_data="act:contact_admin"),
     )
     if is_user_admin:
         kb.add(
-            _btn("⚙️ Admin Console", callback_data="act:admin", style="danger"),
+            _btn("⚙️ Admin Panel", callback_data="act:admin", style="danger"),
             _btn("📡 Ping", callback_data="act:ping"),
-        )
-    else:
-        kb.add(
-            _btn("💬 Contact Admin", callback_data="act:contact_admin"),
-            _btn("📡 Status", callback_data="act:ping"),
         )
     return kb
 
@@ -1304,17 +1343,17 @@ def quick_services_inline(is_user_admin: bool = False) -> telebot.types.InlineKe
 def lookup_followup_inline(is_user_admin: bool = False) -> telebot.types.InlineKeyboardMarkup:
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        _btn("📱 New Phone", callback_data="act:phone", style="primary"),
-        _btn("🆔 New Aadhaar", callback_data="act:aadhar", style="primary"),
+        _btn("📞 Indian Number", callback_data="act:phone", style="primary"),
+        _btn("🪪 Aadhaar Lookup", callback_data="act:aadhar", style="primary"),
     )
     kb.add(
-        _btn("◉ My Profile", callback_data="act:profile"),
-        _btn("🎟 Redeem", callback_data="act:redeem"),
+        _btn("👤 My Profile", callback_data="act:profile"),
+        _btn("🎟 Redeem Code", callback_data="act:redeem"),
     )
     if is_user_admin:
         kb.add(
-            _btn("⚙️ Admin Console", callback_data="act:admin", style="danger"),
-            _btn("📊 Telemetry", callback_data="adm:stats"),
+            _btn("⚙️ Admin Panel", callback_data="act:admin", style="danger"),
+            _btn("📊 Stats", callback_data="adm:stats"),
         )
     return kb
 
@@ -1336,7 +1375,7 @@ def force_join_inline(missing_channels: list[str]) -> telebot.types.InlineKeyboa
 def admin_inline_menu() -> telebot.types.InlineKeyboardMarkup:
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        _btn("📊 Telemetry", callback_data="adm:stats", style="primary"),
+        _btn("📊 Stats", callback_data="adm:stats", style="primary"),
         _btn("🧾 Activity Log", callback_data="adm:activity", style="primary"),
     )
     kb.add(
@@ -1364,13 +1403,13 @@ def admin_inline_menu() -> telebot.types.InlineKeyboardMarkup:
         _btn("📜 Runtime Logs", callback_data="adm:logs"),
     )
     kb.add(
-        _btn("◉ My Profile", callback_data="act:profile"),
-        _btn("📘 Command Guide", callback_data="act:help"),
+        _btn("👤 My Profile", callback_data="act:profile"),
+        _btn("📋 Help", callback_data="act:help"),
     )
     return kb
 
 
-# ── Professional Welcome & Profile Card Formatter ───────────────────────────
+# ── Welcome & Profile Card (No Copyable Tags, No Bot Username) ───────────
 def format_welcome_card(user: dict[str, Any], admin_flag: bool) -> str:
     uid = user["user_id"]
     uname_raw = (user.get("username") or "").strip()
@@ -1378,43 +1417,30 @@ def format_welcome_card(user: dict[str, Any], admin_flag: bool) -> str:
     name_disp = (user.get("full_name") or "").strip() or "Member"
 
     is_prem = bool(user.get("premium")) or admin_flag
-    prem_disp = "ACTIVE" if is_prem else "STANDARD"
-    credits_disp = "UNLIMITED" if admin_flag else str(user.get("balance", 0))
+    prem_disp = "❌ Inactive" if not is_prem else "✅ Active"
+    credits_disp = "Unlimited" if admin_flag else str(user.get("balance", 0))
     refs_disp = str(user.get("referrals", 0))
     searches_disp = str(user.get("searches_count", 0))
-    role_disp = "ADMIN" if admin_flag else ("PREMIUM" if user.get("premium") else "USER")
 
-    identity_grid = _two_col_table(
-        "USER PROFILE",
-        "ACCOUNT METRICS",
+    stats_box = _box_rows(
         [
-            (f"Name : {name_disp[:9]}", f"Credits  : {credits_disp[:6]}"),
-            (f"User : {uname_disp[:9]}", f"Tier     : {prem_disp}"),
-            (f"ID   : {str(uid)[:9]}", f"Referrals: {refs_disp}"),
-            (f"Role : {role_disp}", f"Searches : {searches_disp}"),
+            ("👑 Premium", prem_disp),
+            ("🎁 Referrals", refs_disp),
+            ("📊 Searches", searches_disp),
+            ("💰 Credits", credits_disp),
+            ("👤 Account", f"{name_disp} ({uname_disp}) • ID {uid}"),
         ],
-        col_width=15,
+        col_width=12,
     )
 
-    quick_cmds = (
-        "<b>QUICK COMMANDS</b>\n"
-        "• <code>/phone &lt;10-digit&gt;</code>  │  <code>/aadhaar &lt;12-digit&gt;</code>\n"
-        "• <code>/profile</code>           │  <code>/redeem &lt;CODE&gt;</code>"
-    )
-
-    return render_panel(
-        badge="⚡",
-        title="INTELLIGENCE SEARCH PORTAL",
-        subtitle=(
-            f"Welcome, <b>{esc(name_disp)}</b> — precision index lookup across "
-            f"<b>2.5B+</b> verified records."
-        ),
-        body_html=f"{identity_grid}\n{quick_cmds}",
-        include_footer=True,
+    return (
+        f"<b>⚡ QUICK SERVICES PORTAL</b>\n"
+        f"{stats_box}"
+        f"<b>📶 Quick Services (tap to search):</b>"
     )
 
 
-# ── High-Craft Search Report Formatter (Limited Emojis + ASCII + Bot Footer) ─
+# ── Query Result Formatter (Bot Username ONLY at Bottom + Copyable Values) ──
 def format_search_report(
     search_type: str,
     query_value: str,
@@ -1423,21 +1449,24 @@ def format_search_report(
     remaining_credits: str,
 ) -> str:
     uname = _get_bot_username()
-    watermark = f"@{uname}" if uname else "VERIFIED PORTAL"
+    bot_tag = f"@{uname}" if uname else "StallionInfoBot"
+
     header = (
-        f"<b>🔍 {esc(search_type)} DOSSIER</b>  •  <code>{esc(watermark)}</code>\n"
-        f"<pre>"
-        f"Query   : {esc(query_value)}\n"
-        f"Found   : {len(results)} unique record(s)\n"
-        f"Speed   : {elapsed_ms} ms  |  Credits: {esc(remaining_credits)}"
-        f"</pre>\n"
+        f"<b>⚡ {esc(search_type)} RESULT</b>\n"
+        f"<blockquote>"
+        f"<b>🔍 Lookup</b>  │ {esc(search_type)}\n"
+        f"<b>🎯 Query</b>   │ <code>{esc(query_value)}</code>\n"
+        f"<b>📄 Matches</b> │ {len(results)} record(s)\n"
+        f"<b>⚡ Speed</b>   │ {elapsed_ms} ms\n"
+        f"<b>💰 Credits</b> │ {esc(remaining_credits)}"
+        f"</blockquote>\n"
     )
 
     if not results:
         return (
             header
-            + "<blockquote expandable><b>Status:</b> No matching records returned across active shards.</blockquote>\n"
-            + f"<b>Watermark:</b> <code>{esc(watermark)}</code>"
+            + "<blockquote><b>Status</b> │ No matching records found across active buckets.</blockquote>\n"
+            + f"<b>Bot:</b> {esc(bot_tag)}"
         )
 
     cards: list[str] = []
@@ -1468,27 +1497,23 @@ def format_search_report(
         ]
         linked_str = ", ".join(linked_list) if linked_list else alt_phone
 
-        copy_block = (
-            f"Name: {name} | Father: {father} | Phone: {phone} | "
-            f"Aadhaar: {aadhar} | Region: {esc(location_str)} | Address: {address} | "
-            f"Source: {dataset_bucket} | {esc(watermark)}"
-        )
-
         card = (
-            f"<b>#{idx:02d} — {name}</b>\n"
-            f"• <b>Father:</b> <code>{father}</code>\n"
-            f"• <b>Mobile:</b> <code>{phone}</code>\n"
-            f"• <b>Aadhaar:</b> <code>{aadhar}</code>\n"
-            f"• <b>Linked:</b> <code>{esc(linked_str)}</code>\n"
-            f"• <b>Region:</b> <code>{esc(location_str)}</code>\n"
-            f"• <b>Address:</b> <code>{address}</code>\n"
-            f"• <b>Source:</b> <code>{dataset_bucket}</code>\n"
-            f"<blockquote expandable><b>Tap to Copy Full Record:</b>\n<code>{copy_block}</code></blockquote>"
+            f"<b>#{idx:02d} • {name}</b>\n"
+            f"<blockquote>"
+            f"<b>👤 Name</b>     │ <code>{name}</code>\n"
+            f"<b>👨 Father</b>   │ <code>{father}</code>\n"
+            f"<b>📞 Mobile</b>   │ <code>{phone}</code>\n"
+            f"<b>🪪 Aadhaar</b>  │ <code>{aadhar}</code>\n"
+            f"<b>🔗 Linked</b>   │ <code>{esc(linked_str)}</code>\n"
+            f"<b>📍 Region</b>   │ <code>{esc(location_str)}</code>\n"
+            f"<b>🏠 Address</b>  │ <code>{address}</code>\n"
+            f"<b>📦 Source</b>   │ {dataset_bucket}"
+            f"</blockquote>"
         )
         cards.append(card)
 
     body = "\n\n".join(cards)
-    footer = f"\n{_SUB_DIVIDER}\n<b>{_bot_footer_line()}</b>"
+    footer = f"\n<b>Bot:</b> {esc(bot_tag)}"
     return header + body + footer
 
 
@@ -1547,7 +1572,6 @@ if bot is not None:
 
         return True
 
-    # ── Core User Commands ───────────────────────────────────────────────────
     @bot.message_handler(commands=["start"])
     def handle_start(message: telebot.types.Message) -> None:
         uid = message.from_user.id
@@ -1600,11 +1624,6 @@ if bot is not None:
             format_welcome_card(user, is_admin(uid)),
             reply_markup=quick_services_inline(is_admin(uid)),
         )
-        bot.send_message(
-            message.chat.id,
-            "<b>⌨️ NAVIGATION KEYBOARD ACTIVE</b>  •  <code>Select an option below</code>",
-            reply_markup=main_reply_keyboard(uid),
-        )
 
     @bot.message_handler(commands=["help"])
     def handle_help(message: telebot.types.Message) -> None:
@@ -1612,61 +1631,54 @@ if bot is not None:
         if not _guard_access(uid, message.chat.id):
             return
 
-        user_cmd_grid = _two_col_table(
-            "COMMAND",
-            "DESCRIPTION",
+        user_cmd_grid = _box_rows(
             [
-                ("/phone <10d>", "Mobile lookup"),
-                ("/aadhaar <12d>", "Aadhaar lookup"),
-                ("/profile", "Account & tier"),
-                ("/balance", "Check credits"),
-                ("/redeem <CODE>", "Claim voucher"),
-                ("/ping", "Index latency"),
+                ("/phone", "10-digit mobile lookup"),
+                ("/aadhaar", "12-digit Aadhaar lookup"),
+                ("/profile", "Account, tier & credits"),
+                ("/redeem", "Claim voucher code"),
+                ("/ping", "Index latency check"),
             ],
-            col_width=15,
+            col_width=12,
         )
 
         body = (
-            f"<b>USER COMMAND MATRIX</b>\n{user_cmd_grid}"
-            f"<blockquote><b>Direct Input Tip:</b> You can also send a 10-digit mobile or 12-digit Aadhaar number directly in chat for instant lookup.</blockquote>"
+            f"<b>✨ Command</b>  │  <b>⚡ Function</b>\n{user_cmd_grid}"
+            f"<blockquote>Tap any quick service button or send a 10/12-digit number directly.</blockquote>"
         )
 
         if is_admin(uid):
-            admin_cmd_grid = _two_col_table(
-                "ADMIN CMD",
-                "ACTION",
+            admin_cmd_grid = _box_rows(
                 [
-                    ("/admin", "Open console"),
-                    ("/stats", "System metrics"),
-                    ("/activity [n]", "User events"),
-                    ("/logs [n]", "Runtime logs"),
-                    ("/syncdb", "GitHub backup"),
-                    ("/setpremium", "Toggle tier"),
-                    ("/addcredits", "Grant credits"),
-                    ("/removecredits", "Deduct credits"),
-                    ("/gencode", "Create voucher"),
-                    ("/protect", "Shield target"),
-                    ("/unprotect", "Unshield target"),
-                    ("/protected", "List shielded"),
-                    ("/addchannel", "Add force-join"),
-                    ("/delchannel", "Del force-join"),
-                    ("/channels", "List channels"),
-                    ("/ban / /unban", "Access control"),
-                    ("/broadcast", "Mass dispatch"),
-                    ("/maintenance", "Toggle status"),
+                    ("/admin", "Open admin panel"),
+                    ("/stats", "System telemetry"),
+                    ("/activity", "User activity log"),
+                    ("/logs", "Runtime log buffer"),
+                    ("/syncdb", "GitHub state sync"),
+                    ("/setpremium", "Toggle user premium"),
+                    ("/addcredits", "Grant user credits"),
+                    ("/removecredits", "Deduct user credits"),
+                    ("/gencode", "Create voucher code"),
+                    ("/protect", "Protect target ID"),
+                    ("/unprotect", "Remove protection"),
+                    ("/protected", "List protected IDs"),
+                    ("/addchannel", "Add force-join channel"),
+                    ("/delchannel", "Remove force-join"),
+                    ("/channels", "List force channels"),
+                    ("/ban / /unban", "User access control"),
+                    ("/broadcast", "Broadcast message"),
+                    ("/maintenance", "Toggle maintenance"),
                 ],
                 col_width=15,
             )
-            body += f"\n\n<b>ADMINISTRATOR COMMAND MATRIX</b>\n{admin_cmd_grid}"
+            body += f"\n<b>🛠 Admin Command</b>  │  <b>⚡ Action</b>\n{admin_cmd_grid}"
 
         bot.send_message(
             message.chat.id,
             render_panel(
-                badge="📘",
-                title="COMMAND & USAGE REFERENCE",
-                subtitle="Structured command directory and instant lookup syntax.",
+                badge="📋",
+                title="COMMAND & USAGE GUIDE",
                 body_html=body,
-                include_footer=True,
             ),
             reply_markup=main_reply_keyboard(uid),
         )
@@ -1696,12 +1708,12 @@ if bot is not None:
             msg = bot.send_message(
                 message.chat.id,
                 render_panel(
-                    badge="📱",
-                    title="PHONE NUMBER LOOKUP",
-                    subtitle="Enter the <b>10-digit mobile number</b> to query across active buckets.",
+                    badge="📞",
+                    title="INDIAN NUMBER LOOKUP",
+                    subtitle="Send the 10-digit mobile number to search.",
                     kv_rows=[
                         ("Format", "10 digits (e.g. 9876543210)"),
-                        ("Index", "Dedicated Phone Shards"),
+                        ("Index", "Phone Shards"),
                     ],
                 ),
                 reply_markup=cancel_reply_keyboard(),
@@ -1720,12 +1732,12 @@ if bot is not None:
             msg = bot.send_message(
                 message.chat.id,
                 render_panel(
-                    badge="🆔",
-                    title="AADHAAR NUMBER LOOKUP",
-                    subtitle="Enter the <b>12-digit Aadhaar number</b> to query across active buckets.",
+                    badge="🪪",
+                    title="AADHAAR LOOKUP",
+                    subtitle="Send the 12-digit Aadhaar number to search.",
                     kv_rows=[
                         ("Format", "12 digits (e.g. 123456789012)"),
-                        ("Index", "Dedicated Aadhaar Shards"),
+                        ("Index", "Aadhaar Shards"),
                     ],
                 ),
                 reply_markup=cancel_reply_keyboard(),
@@ -1745,11 +1757,11 @@ if bot is not None:
                 message.chat.id,
                 render_panel(
                     badge="🎟",
-                    title="REDEEM VOUCHER CODE",
-                    subtitle="Send your promotional or gift voucher code below to credit your account.",
+                    title="REDEEM CODE",
+                    subtitle="Send your voucher code to add credits.",
                     kv_rows=[
-                        ("Format", "ALPHANUMERIC CODE"),
-                        ("Credit", "Instant wallet top-up"),
+                        ("Format", "Voucher code"),
+                        ("Reward", "Instant credit top-up"),
                     ],
                 ),
                 reply_markup=cancel_reply_keyboard(),
@@ -1758,7 +1770,6 @@ if bot is not None:
             return
         _apply_redeem_code(uid, message.chat.id, parts[1])
 
-    # ── Admin-Only Commands ──────────────────────────────────────────────────
     @bot.message_handler(commands=["admin"])
     def cmd_admin(message: telebot.types.Message) -> None:
         if not is_admin(message.from_user.id):
@@ -1767,10 +1778,9 @@ if bot is not None:
             message.chat.id,
             render_panel(
                 badge="⚙️",
-                title="ADMINISTRATOR CONTROL PANEL",
-                subtitle="Live system management, user credit controls, and audit telemetry.",
+                title="ADMIN PANEL",
+                subtitle="<b>✨ Module</b>  │  <b>⚡ Status</b>",
                 kv_rows=[
-                    ("Mode", "LIVE CONSOLE"),
                     ("Buckets", f"{len(HF_BUCKETS)} active"),
                     ("Maintenance", "ON" if is_maintenance_mode() else "OFF"),
                     ("GitHub Sync", "ACTIVE" if _github_backup_configured() else "OFF"),
@@ -1797,7 +1807,7 @@ if bot is not None:
             message,
             render_panel(
                 badge="📡",
-                title="SYSTEM HEALTH & LATENCY",
+                title="SERVICE STATUS",
                 kv_rows=[
                     ("Latency", f"{ms} ms"),
                     ("Buckets", f"{len(HF_BUCKETS)} active"),
@@ -1821,8 +1831,8 @@ if bot is not None:
             message.chat.id,
             render_panel(
                 badge="🧾",
-                title=f"BOT ACTIVITY LOG (LAST {lim})",
-                body_html=f"<pre>{esc(txt)}</pre>",
+                title=f"ACTIVITY LOG (LAST {lim})",
+                note_html=esc(txt),
             ),
         )
 
@@ -1842,32 +1852,31 @@ if bot is not None:
             maint = "ON" if is_maintenance_mode() else "OFF"
             gh_status = "ACTIVE" if _github_backup_configured() else "DISABLED"
 
-            telemetry_grid = _two_col_table(
-                "INDEX & ENGINE",
-                "USERS & SECURITY",
-                [
-                    (f"Rows  : {TOTAL_RECORDS:,}"[:16], f"Users   : {total_users}"),
-                    (f"Bkts  : {len(HF_BUCKETS)} active", f"Premium : {prem_users}"),
-                    (f"Query : {total_searches}", f"Refers  : {total_refs}"),
-                    (f"Maint : {maint}", f"Banned  : {banned_cnt}"),
-                    (f"GH Sync: {gh_status}", f"Shield  : {prot_cnt}"),
-                    (f"Chans : {ch_cnt}", f"Codes   : {code_cnt}"),
-                ],
-                col_width=16,
-            )
-
             bot.send_message(
                 message.chat.id,
                 render_panel(
                     badge="📊",
                     title="SYSTEM TELEMETRY",
-                    subtitle=f"Last GitHub snapshot sync: <code>{esc(_LAST_GITHUB_SYNC)}</code>",
-                    body_html=telemetry_grid,
+                    subtitle="<b>✨ Metric</b>  │  <b>⚡ Value</b>",
+                    kv_rows=[
+                        ("Total Users", total_users),
+                        ("Premium Users", prem_users),
+                        ("Total Searches", total_searches),
+                        ("Referrals", total_refs),
+                        ("Active Buckets", len(HF_BUCKETS)),
+                        ("Protected IDs", prot_cnt),
+                        ("Force Channels", ch_cnt),
+                        ("Voucher Codes", code_cnt),
+                        ("Banned Users", banned_cnt),
+                        ("Maintenance", maint),
+                        ("GitHub Sync", gh_status),
+                        ("Last Sync", _LAST_GITHUB_SYNC),
+                    ],
                 ),
             )
         except Exception as exc:
             logger.exception("cmd_stats failed")
-            bot.reply_to(message, f"Failed to load stats: <code>{esc(str(exc))}</code>")
+            bot.reply_to(message, f"Failed to load stats: {esc(str(exc))}")
 
     @bot.message_handler(commands=["logs"])
     def cmd_logs(message: telebot.types.Message) -> None:
@@ -1881,13 +1890,13 @@ if bot is not None:
         if not lines:
             bot.reply_to(message, "No log entries recorded yet.")
             return
-        formatted = "\n".join(esc(line[-180:]) for line in lines)
+        formatted = "\n".join(line[-180:] for line in lines)
         bot.send_message(
             message.chat.id,
             render_panel(
                 badge="📜",
-                title=f"RECENT SYSTEM LOGS ({len(lines)})",
-                body_html=f"<pre>{formatted}</pre>",
+                title=f"RUNTIME LOGS ({len(lines)})",
+                note_html=esc(formatted),
             ),
         )
 
@@ -1916,7 +1925,7 @@ if bot is not None:
             return
         parts = (message.text or "").split()
         if len(parts) != 3 or not parts[1].isdigit() or parts[2].lower() not in {"on", "off", "1", "0"}:
-            bot.reply_to(message, "Usage: <code>/setpremium &lt;user_id&gt; &lt;on|off&gt;</code>")
+            bot.reply_to(message, "Usage: /setpremium &lt;user_id&gt; &lt;on|off&gt;")
             return
         target_uid = int(parts[1])
         enabled = parts[2].lower() in {"on", "1"}
@@ -1926,11 +1935,8 @@ if bot is not None:
             message,
             render_panel(
                 badge="👑",
-                title="PREMIUM STATUS UPDATED",
-                kv_rows=[
-                    ("User ID", target_uid),
-                    ("Tier", "ACTIVE" if enabled else "STANDARD"),
-                ],
+                title="PREMIUM UPDATED",
+                kv_rows=[("User ID", target_uid), ("Status", "Active" if enabled else "Inactive")],
             ),
         )
 
@@ -1940,7 +1946,7 @@ if bot is not None:
             return
         parts = (message.text or "").split()
         if len(parts) != 3 or not parts[1].isdigit() or not parts[2].lstrip("-").isdigit():
-            bot.reply_to(message, "Usage: <code>/addcredits &lt;user_id&gt; &lt;amount&gt;</code>")
+            bot.reply_to(message, "Usage: /addcredits &lt;user_id&gt; &lt;amount&gt;")
             return
         target_uid = int(parts[1])
         amount = int(parts[2])
@@ -1951,11 +1957,7 @@ if bot is not None:
             render_panel(
                 badge="➕",
                 title="CREDITS UPDATED",
-                kv_rows=[
-                    ("User ID", target_uid),
-                    ("Adjustment", f"{amount:+d}"),
-                    ("New Balance", new_bal),
-                ],
+                kv_rows=[("User ID", target_uid), ("Adjustment", f"{amount:+d}"), ("New Balance", new_bal)],
             ),
         )
 
@@ -1965,7 +1967,7 @@ if bot is not None:
             return
         parts = (message.text or "").split()
         if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
-            bot.reply_to(message, "Usage: <code>/removecredits &lt;user_id&gt; &lt;amount&gt;</code>")
+            bot.reply_to(message, "Usage: /removecredits &lt;user_id&gt; &lt;amount&gt;")
             return
         target_uid = int(parts[1])
         amount = int(parts[2])
@@ -1976,11 +1978,7 @@ if bot is not None:
             render_panel(
                 badge="➖",
                 title="CREDITS DEDUCTED",
-                kv_rows=[
-                    ("User ID", target_uid),
-                    ("Deducted", f"-{amount}"),
-                    ("New Balance", new_bal),
-                ],
+                kv_rows=[("User ID", target_uid), ("Deducted", f"-{amount}"), ("New Balance", new_bal)],
             ),
         )
 
@@ -1990,7 +1988,7 @@ if bot is not None:
             return
         parts = (message.text or "").split()
         if len(parts) != 4 or not parts[2].isdigit() or not parts[3].isdigit():
-            bot.reply_to(message, "Usage: <code>/gencode &lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;</code>")
+            bot.reply_to(message, "Usage: /gencode &lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;")
             return
         code = parts[1].upper()
         credits = int(parts[2])
@@ -2015,11 +2013,7 @@ if bot is not None:
             render_panel(
                 badge="🎟",
                 title="VOUCHER GENERATED",
-                kv_rows=[
-                    ("Code", code),
-                    ("Credits", f"+{credits}"),
-                    ("Max Uses", limit_total),
-                ],
+                kv_rows=[("Code", code), ("Credits", f"+{credits}"), ("Max Uses", limit_total)],
             ),
         )
 
@@ -2029,7 +2023,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=2)
         if len(parts) < 2:
-            bot.reply_to(message, "Usage: <code>/protect &lt;phone_or_aadhaar&gt; [note]</code>")
+            bot.reply_to(message, "Usage: /protect &lt;phone_or_aadhaar&gt; [note]")
             return
         digits = "".join(ch for ch in parts[1] if ch.isdigit())
         if len(digits) > 10 and digits.startswith("91"):
@@ -2053,11 +2047,7 @@ if bot is not None:
             render_panel(
                 badge="🛡",
                 title="TARGET PROTECTED",
-                kv_rows=[
-                    ("Type", target_type),
-                    ("Target", digits),
-                    ("Note", note),
-                ],
+                kv_rows=[("Type", target_type), ("Target", digits), ("Note", note)],
             ),
         )
 
@@ -2067,7 +2057,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2:
-            bot.reply_to(message, "Usage: <code>/unprotect &lt;phone_or_aadhaar&gt;</code>")
+            bot.reply_to(message, "Usage: /unprotect &lt;phone_or_aadhaar&gt;")
             return
         digits = "".join(ch for ch in parts[1] if ch.isdigit())
         if len(digits) > 10 and digits.startswith("91"):
@@ -2089,7 +2079,7 @@ if bot is not None:
                 ),
             )
         else:
-            bot.reply_to(message, f"Target <code>{digits}</code> was not in protected list.")
+            bot.reply_to(message, f"Target {esc(digits)} was not in protected list.")
 
     @bot.message_handler(commands=["protected"])
     def cmd_list_protected(message: telebot.types.Message) -> None:
@@ -2100,7 +2090,7 @@ if bot is not None:
             fetch="all",
         )
         if not rows:
-            bot.reply_to(message, "No protected numbers or Aadhaar IDs configured.")
+            bot.reply_to(message, "No protected numbers or IDs configured.")
             return
         kv_list = [(f"{r['target_value']} [{r['target_type']}]", r["note"]) for r in rows]
         bot.reply_to(
@@ -2118,7 +2108,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2:
-            bot.reply_to(message, "Usage: <code>/addchannel @ChannelUsername</code>")
+            bot.reply_to(message, "Usage: /addchannel @ChannelUsername")
             return
         ch = parts[1].strip()
         if not ch.startswith("@"):
@@ -2148,7 +2138,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2:
-            bot.reply_to(message, "Usage: <code>/delchannel @ChannelUsername</code>")
+            bot.reply_to(message, "Usage: /delchannel @ChannelUsername")
             return
         ch = parts[1].strip()
         if not ch.startswith("@"):
@@ -2170,7 +2160,7 @@ if bot is not None:
                 ),
             )
         else:
-            bot.reply_to(message, f"Channel <code>{esc(ch)}</code> not found.")
+            bot.reply_to(message, f"Channel {esc(ch)} not found.")
 
     @bot.message_handler(commands=["channels"])
     def cmd_list_channels(message: telebot.types.Message) -> None:
@@ -2196,7 +2186,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=2)
         if len(parts) < 2 or not parts[1].isdigit():
-            bot.reply_to(message, "Usage: <code>/ban &lt;user_id&gt; [reason]</code>")
+            bot.reply_to(message, "Usage: /ban &lt;user_id&gt; [reason]")
             return
         target_uid = int(parts[1])
         if is_admin(target_uid):
@@ -2217,10 +2207,7 @@ if bot is not None:
             render_panel(
                 badge="🚫",
                 title="USER BANNED",
-                kv_rows=[
-                    ("User ID", target_uid),
-                    ("Reason", reason),
-                ],
+                kv_rows=[("User ID", target_uid), ("Reason", reason)],
             ),
         )
 
@@ -2230,7 +2217,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].isdigit():
-            bot.reply_to(message, "Usage: <code>/unban &lt;user_id&gt;</code>")
+            bot.reply_to(message, "Usage: /unban &lt;user_id&gt;")
             return
         target_uid = int(parts[1])
         state_exec(
@@ -2255,7 +2242,7 @@ if bot is not None:
             return
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2 or parts[1].strip().lower() not in {"on", "off"}:
-            bot.reply_to(message, "Usage: <code>/maintenance &lt;on|off&gt;</code>")
+            bot.reply_to(message, "Usage: /maintenance &lt;on|off&gt;")
             return
         enabled = parts[1].strip().lower() == "on"
         set_maintenance_mode(enabled)
@@ -2264,7 +2251,7 @@ if bot is not None:
             message,
             render_panel(
                 badge="🛠",
-                title="MAINTENANCE MODE UPDATED",
+                title="MAINTENANCE UPDATED",
                 kv_rows=[("Status", "ON" if enabled else "OFF")],
             ),
         )
@@ -2278,7 +2265,7 @@ if bot is not None:
             render_panel(
                 badge="📣",
                 title="BROADCAST DISPATCH",
-                subtitle="Send the text, media, or forwarded message to broadcast to all active users (or tap <b>Cancel</b>).",
+                subtitle="Send the message to broadcast to all users, or tap Cancel.",
             ),
             reply_markup=cancel_reply_keyboard(),
         )
@@ -2314,16 +2301,11 @@ if bot is not None:
             render_panel(
                 badge="📣",
                 title="BROADCAST COMPLETE",
-                kv_rows=[
-                    ("Delivered", sent),
-                    ("Failed", failed),
-                    ("Total", sent + failed),
-                ],
+                kv_rows=[("Delivered", sent), ("Failed", failed), ("Total", sent + failed)],
             ),
             reply_markup=main_reply_keyboard(uid),
         )
 
-    # ── In-Chat Inline Button Callbacks (Strict Admin Guard) ──────────────────
     @bot.callback_query_handler(func=lambda call: True)
     def handle_callbacks(call: telebot.types.CallbackQuery) -> None:
         uid = call.from_user.id
@@ -2331,7 +2313,7 @@ if bot is not None:
         data = call.data or ""
 
         if data == "act:verify":
-            joined, missing = check_user_channels(uid)
+            joined, _ = check_user_channels(uid)
             if not joined:
                 bot.answer_callback_query(
                     call.id,
@@ -2351,7 +2333,7 @@ if bot is not None:
                     render_panel(
                         badge="✅",
                         title="VERIFICATION COMPLETE",
-                        subtitle="Your membership is confirmed and full search access is now unlocked.",
+                        subtitle="Membership confirmed. Quick services are now unlocked.",
                     ),
                     chat_id,
                     call.message.message_id,
@@ -2360,7 +2342,7 @@ if bot is not None:
                 pass
             bot.send_message(
                 chat_id,
-                "<b>⌨️ MAIN MENU READY</b>  •  <code>Select a service below</code>",
+                "<b>⚡ QUICK SERVICES READY</b>",
                 reply_markup=main_reply_keyboard(uid),
             )
             return
@@ -2376,17 +2358,35 @@ if bot is not None:
 
         bot.answer_callback_query(call.id)
 
-        if data == "act:phone":
+        if data == "act:all_services":
+            bot.send_message(
+                chat_id,
+                render_panel(
+                    badge="📋",
+                    title="ALL SERVICES (A-Z)",
+                    subtitle="<b>✨ Service</b>  │  <b>⚡ Status</b>",
+                    body_html=_box_rows(
+                        [
+                            ("📞 Indian Number", "Active (10-digit)"),
+                            ("🪪 Aadhaar Lookup", "Active (12-digit)"),
+                            ("🎟 Redeem Code", "Active"),
+                            ("🎁 Refer & Earn", "Active (+1 Credit)"),
+                            ("👤 My Profile", "Active"),
+                        ],
+                        col_width=18,
+                    ),
+                ),
+                reply_markup=quick_services_inline(is_admin(uid)),
+            )
+
+        elif data == "act:phone":
             msg = bot.send_message(
                 chat_id,
                 render_panel(
-                    badge="📱",
-                    title="PHONE NUMBER LOOKUP",
-                    subtitle="Enter the <b>10-digit mobile number</b> to query across active buckets.",
-                    kv_rows=[
-                        ("Format", "10 digits (e.g. 9876543210)"),
-                        ("Index", "Dedicated Phone Shards"),
-                    ],
+                    badge="📞",
+                    title="INDIAN NUMBER LOOKUP",
+                    subtitle="Send the 10-digit mobile number to search.",
+                    kv_rows=[("Format", "10 digits (e.g. 9876543210)"), ("Index", "Phone Shards")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2396,19 +2396,16 @@ if bot is not None:
             msg = bot.send_message(
                 chat_id,
                 render_panel(
-                    badge="🆔",
-                    title="AADHAAR NUMBER LOOKUP",
-                    subtitle="Enter the <b>12-digit Aadhaar number</b> to query across active buckets.",
-                    kv_rows=[
-                        ("Format", "12 digits (e.g. 123456789012)"),
-                        ("Index", "Dedicated Aadhaar Shards"),
-                    ],
+                    badge="🪪",
+                    title="AADHAAR LOOKUP",
+                    subtitle="Send the 12-digit Aadhaar number to search.",
+                    kv_rows=[("Format", "12 digits (e.g. 123456789012)"), ("Index", "Aadhaar Shards")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
             bot.register_next_step_handler(msg, _step_aadhaar_search)
 
-        elif data == "act:profile" or data == "act:balance":
+        elif data in {"act:profile", "act:balance"}:
             full_name = (
                 f"{call.from_user.first_name or ''} {call.from_user.last_name or ''}".strip()
             )
@@ -2424,12 +2421,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🎟",
-                    title="REDEEM VOUCHER CODE",
-                    subtitle="Send your promotional or gift voucher code below to credit your account.",
-                    kv_rows=[
-                        ("Format", "ALPHANUMERIC CODE"),
-                        ("Credit", "Instant wallet top-up"),
-                    ],
+                    title="REDEEM CODE",
+                    subtitle="Send your voucher code to add credits.",
+                    kv_rows=[("Format", "Voucher code"), ("Reward", "Instant credit top-up")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2444,10 +2438,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="⚙️",
-                    title="ADMINISTRATOR CONTROL PANEL",
-                    subtitle="Live system management, user credit controls, and audit telemetry.",
+                    title="ADMIN PANEL",
+                    subtitle="<b>✨ Module</b>  │  <b>⚡ Status</b>",
                     kv_rows=[
-                        ("Mode", "LIVE CONSOLE"),
                         ("Buckets", f"{len(HF_BUCKETS)} active"),
                         ("Maintenance", "ON" if is_maintenance_mode() else "OFF"),
                         ("GitHub Sync", "ACTIVE" if _github_backup_configured() else "OFF"),
@@ -2462,13 +2455,13 @@ if bot is not None:
 
         elif data == "adm:logs" and is_admin(uid):
             lines = get_recent_logs(20)
-            formatted = "\n".join(esc(line[-180:]) for line in lines) if lines else "No logs yet."
+            formatted = "\n".join(line[-180:] for line in lines) if lines else "No logs yet."
             bot.send_message(
                 chat_id,
                 render_panel(
                     badge="📜",
-                    title="RUNTIME AUDIT LOGS",
-                    body_html=f"<pre>{formatted}</pre>",
+                    title="RUNTIME LOGS",
+                    note_html=esc(formatted),
                 ),
             )
 
@@ -2500,7 +2493,7 @@ if bot is not None:
                     badge="📢",
                     title="FORCE-JOIN CHANNELS",
                     kv_rows=kv_list,
-                    note_html="Manage via <code>/addchannel @Channel</code> or <code>/delchannel @Channel</code>",
+                    note_html="Use /addchannel @Channel or /delchannel @Channel",
                 ),
             )
 
@@ -2520,7 +2513,7 @@ if bot is not None:
                     badge="🛡",
                     title="PROTECTED TARGETS",
                     kv_rows=kv_list,
-                    note_html="Manage via <code>/protect &lt;number&gt; [note]</code> or <code>/unprotect &lt;number&gt;</code>",
+                    note_html="Use /protect &lt;number&gt; [note] or /unprotect &lt;number&gt;",
                 ),
             )
 
@@ -2531,43 +2524,31 @@ if bot is not None:
             bot.send_message(
                 chat_id,
                 render_panel(
-                    badge="❖",
-                    title="REFERRAL & REWARD PROGRAM",
-                    subtitle="Share your personal invite link to earn <b>+1 search credit</b> per verified signup.",
+                    badge="🎁",
+                    title="REFER & EARN",
+                    subtitle="Invite friends to earn 1 credit per signup.",
                     kv_rows=[
                         ("Referrals", u_rec.get("referrals", 0)),
                         ("Reward", "+1 Credit / Invite"),
                         ("Invite Link", ref_link),
                     ],
-                    include_footer=True,
                 ),
             )
 
         elif data == "act:premium":
             u_rec, _ = get_or_create_user(uid)
-            tier = "ACTIVE" if (u_rec.get("premium") or is_admin(uid)) else "STANDARD"
-            tier_table = _two_col_table(
-                "STANDARD TIER",
-                "PREMIUM TIER",
-                [
-                    ("Credit-based", "Priority queue"),
-                    ("All shards", "Extended cap"),
-                    ("Voucher topup", "Direct support"),
-                ],
-                col_width=15,
-            )
+            tier = "Active" if (u_rec.get("premium") or is_admin(uid)) else "Inactive"
             bot.send_message(
                 chat_id,
                 render_panel(
-                    badge="✦",
-                    title="MEMBERSHIP TIER OVERVIEW",
+                    badge="👑",
+                    title="MEMBERSHIP TIER",
+                    subtitle="<b>✨ Standard</b>  │  <b>⚡ Premium</b>",
                     kv_rows=[
-                        ("Current Tier", tier),
-                        ("User ID", uid),
+                        ("Current Status", tier),
+                        ("Standard", "Credit-based access"),
+                        ("Premium", "Priority support"),
                     ],
-                    body_html=tier_table,
-                    note_html="Contact an administrator to upgrade your tier or request bulk credits.",
-                    include_footer=True,
                 ),
             )
 
@@ -2576,13 +2557,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="💬",
-                    title="ADMINISTRATOR SUPPORT",
-                    subtitle="Need credit top-ups, voucher codes, or account assistance?",
-                    kv_rows=[
-                        ("Your ID", uid),
-                        ("Voucher", "Tap 🎟 Redeem Code"),
-                    ],
-                    note_html="Share your User ID above when messaging your bot administrator.",
+                    title="CONTACT ADMIN",
+                    subtitle="Need credits, voucher codes, or assistance?",
+                    kv_rows=[("Your ID", uid), ("Redeem", "Tap Redeem Code")],
                 ),
             )
 
@@ -2594,7 +2571,7 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="📡",
-                    title="SYSTEM HEALTH & LATENCY",
+                    title="SERVICE STATUS",
                     kv_rows=[
                         ("Latency", f"{ms} ms"),
                         ("Buckets", ", ".join(HF_BUCKETS)),
@@ -2611,8 +2588,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🧾",
-                    title="BOT ACTIVITY LOG",
-                    body_html=f"<pre>{esc(txt)}</pre>",
+                    title="ACTIVITY LOG",
+                    note_html=esc(txt),
                 ),
             )
 
@@ -2621,9 +2598,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="➕",
-                    title="ADD USER CREDITS",
-                    subtitle="Send target user ID and credit amount separated by space.",
-                    kv_rows=[("Syntax", "<user_id> <amount>"), ("Example", "123456789 25")],
+                    title="ADD CREDITS",
+                    subtitle="Send user ID and credit amount.",
+                    kv_rows=[("Format", "&lt;user_id&gt; &lt;amount&gt;"), ("Example", "123456789 25")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2634,9 +2611,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="➖",
-                    title="DEDUCT USER CREDITS",
-                    subtitle="Send target user ID and credit amount to deduct.",
-                    kv_rows=[("Syntax", "<user_id> <amount>"), ("Example", "123456789 10")],
+                    title="DEDUCT CREDITS",
+                    subtitle="Send user ID and credit amount to deduct.",
+                    kv_rows=[("Format", "&lt;user_id&gt; &lt;amount&gt;"), ("Example", "123456789 10")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2647,9 +2624,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="👑",
-                    title="SET PREMIUM STATUS",
-                    subtitle="Send target user ID and desired tier state.",
-                    kv_rows=[("Syntax", "<user_id> <on|off>"), ("Example", "123456789 on")],
+                    title="SET PREMIUM",
+                    subtitle="Send user ID and status.",
+                    kv_rows=[("Format", "&lt;user_id&gt; &lt;on|off&gt;"), ("Example", "123456789 on")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2660,9 +2637,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🎟",
-                    title="GENERATE VOUCHER CODE",
-                    subtitle="Send code label, credit value, and maximum redemptions.",
-                    kv_rows=[("Syntax", "<CODE> <CREDITS> <MAX_USES>"), ("Example", "VIP50 50 10")],
+                    title="GENERATE VOUCHER",
+                    subtitle="Send code, credits, and max uses.",
+                    kv_rows=[("Format", "&lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;"), ("Example", "VIP50 50 10")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2673,9 +2650,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🚫",
-                    title="BAN USER ACCOUNT",
-                    subtitle="Send target user ID and optional suspension reason.",
-                    kv_rows=[("Syntax", "<user_id> [reason]"), ("Example", "123456789 Abuse")],
+                    title="BAN USER",
+                    subtitle="Send user ID and optional reason.",
+                    kv_rows=[("Format", "&lt;user_id&gt; [reason]"), ("Example", "123456789 Abuse")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2686,9 +2663,9 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="✅",
-                    title="UNBAN USER ACCOUNT",
-                    subtitle="Send the numeric user ID to restore access.",
-                    kv_rows=[("Syntax", "<user_id>"), ("Example", "123456789")],
+                    title="UNBAN USER",
+                    subtitle="Send user ID to restore access.",
+                    kv_rows=[("Format", "&lt;user_id&gt;"), ("Example", "123456789")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -2702,13 +2679,12 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🛠",
-                    title="MAINTENANCE MODE UPDATED",
+                    title="MAINTENANCE UPDATED",
                     kv_rows=[("Status", "ON" if next_state else "OFF")],
                 ),
                 reply_markup=admin_inline_menu(),
             )
 
-    # ── Step Handlers & Core Lookup Execution ────────────────────────────────
     def _step_adm_add_credits(message: telebot.types.Message) -> None:
         uid = message.from_user.id
         if not is_admin(uid):
@@ -2716,11 +2692,11 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         txt = (message.text or "").strip()
         if txt == BTN_CANCEL:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         parts = txt.split()
         if len(parts) != 2 or not parts[0].isdigit() or not parts[1].lstrip("-").isdigit():
-            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;user_id&gt; &lt;amount&gt;</code>", reply_markup=admin_inline_menu())
+            bot.send_message(message.chat.id, "Invalid format. Use &lt;user_id&gt; &lt;amount&gt;.", reply_markup=admin_inline_menu())
             return
         new_bal = update_balance(int(parts[0]), int(parts[1]))
         bot.send_message(
@@ -2740,11 +2716,11 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         txt = (message.text or "").strip()
         if txt == BTN_CANCEL:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         parts = txt.split()
         if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;user_id&gt; &lt;amount&gt;</code>", reply_markup=admin_inline_menu())
+            bot.send_message(message.chat.id, "Invalid format. Use &lt;user_id&gt; &lt;amount&gt;.", reply_markup=admin_inline_menu())
             return
         new_bal = update_balance(int(parts[0]), -int(parts[1]))
         bot.send_message(
@@ -2764,11 +2740,11 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         txt = (message.text or "").strip()
         if txt == BTN_CANCEL:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         parts = txt.split()
         if len(parts) != 2 or not parts[0].isdigit() or parts[1].lower() not in {"on", "off", "1", "0"}:
-            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;user_id&gt; &lt;on|off&gt;</code>", reply_markup=admin_inline_menu())
+            bot.send_message(message.chat.id, "Invalid format. Use &lt;user_id&gt; &lt;on|off&gt;.", reply_markup=admin_inline_menu())
             return
         en = parts[1].lower() in {"on", "1"}
         set_premium_status(int(parts[0]), en)
@@ -2776,8 +2752,8 @@ if bot is not None:
             message.chat.id,
             render_panel(
                 badge="👑",
-                title="PREMIUM STATUS UPDATED",
-                kv_rows=[("User ID", parts[0]), ("Tier", "ACTIVE" if en else "STANDARD")],
+                title="PREMIUM UPDATED",
+                kv_rows=[("User ID", parts[0]), ("Status", "Active" if en else "Inactive")],
             ),
             reply_markup=admin_inline_menu(),
         )
@@ -2789,11 +2765,11 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         txt = (message.text or "").strip()
         if txt == BTN_CANCEL:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         parts = txt.split()
         if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
-            bot.send_message(message.chat.id, "Invalid format. Expected: <code>&lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;</code>", reply_markup=admin_inline_menu())
+            bot.send_message(message.chat.id, "Invalid format. Use &lt;CODE&gt; &lt;CREDITS&gt; &lt;MAX_USES&gt;.", reply_markup=admin_inline_menu())
             return
         code = parts[0].upper()
         credits = int(parts[1])
@@ -2821,7 +2797,7 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         txt = (message.text or "").strip()
         if txt == BTN_CANCEL:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         parts = txt.split(maxsplit=1)
         if not parts[0].isdigit() or is_admin(int(parts[0])):
@@ -2851,7 +2827,7 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         txt = (message.text or "").strip()
         if txt == BTN_CANCEL:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         if not txt.isdigit():
             bot.send_message(message.chat.id, "Send a valid numeric user ID.", reply_markup=admin_inline_menu())
@@ -2872,7 +2848,7 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         text = (message.text or "").strip()
         if text == BTN_CANCEL or text.lower() in {"/cancel", "/back"}:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         _execute_phone_lookup(uid, message.chat.id, text)
 
@@ -2881,7 +2857,7 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         text = (message.text or "").strip()
         if text == BTN_CANCEL or text.lower() in {"/cancel", "/back"}:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         _execute_aadhaar_lookup(uid, message.chat.id, text)
 
@@ -2890,7 +2866,7 @@ if bot is not None:
         _safe_delete_msg(message.chat.id, message.message_id)
         text = (message.text or "").strip()
         if text == BTN_CANCEL or text.lower() in {"/cancel", "/back"}:
-            bot.send_message(message.chat.id, "<b>✖ OPERATION CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
+            bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
             return
         _apply_redeem_code(uid, message.chat.id, text)
 
@@ -2906,9 +2882,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="⚠️",
-                    title="VOUCHER ALREADY CLAIMED",
-                    subtitle="This voucher code has already been redeemed on your account.",
-                    kv_rows=[("Code", code), ("Status", "ALREADY USED")],
+                    title="ALREADY CLAIMED",
+                    kv_rows=[("Code", code), ("Status", "Already Used")],
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -2924,9 +2899,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="❌",
-                    title="INVALID VOUCHER CODE",
-                    subtitle="No matching voucher code was found in the registry.",
-                    kv_rows=[("Code", code), ("Status", "NOT FOUND")],
+                    title="INVALID CODE",
+                    kv_rows=[("Code", code), ("Status", "Not Found")],
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -2937,9 +2911,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="⌛",
-                    title="VOUCHER EXPIRED",
-                    subtitle="This voucher has reached its maximum redemption capacity.",
-                    kv_rows=[("Code", code), ("Status", "EXHAUSTED")],
+                    title="CODE EXHAUSTED",
+                    kv_rows=[("Code", code), ("Status", "Limit Reached")],
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -2956,19 +2929,18 @@ if bot is not None:
             commit=True,
         )
         new_bal = update_balance(uid, int(row["credits"]))
-        bal_str = "UNLIMITED" if is_admin(uid) else str(new_bal)
+        bal_str = "Unlimited" if is_admin(uid) else str(new_bal)
 
         bot.send_message(
             chat_id,
             render_panel(
                 badge="🎉",
-                title="VOUCHER REDEEMED",
+                title="CODE REDEEMED",
                 kv_rows=[
                     ("Code", code),
-                    ("Added", f"+{row['credits']} CREDITS"),
+                    ("Added", f"+{row['credits']} Credits"),
                     ("New Balance", bal_str),
                 ],
-                include_footer=True,
             ),
             reply_markup=main_reply_keyboard(uid),
         )
@@ -2986,8 +2958,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="⚠️",
-                    title="INVALID MOBILE NUMBER",
-                    subtitle="Provide a valid <b>10-digit</b> mobile number (e.g., <code>9876543210</code>).",
+                    title="INVALID NUMBER",
+                    subtitle="Send a valid 10-digit mobile number.",
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -2999,8 +2971,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🛡",
-                    title="PROTECTED RECORD",
-                    subtitle="Queries on this mobile number are restricted by administrative policy.",
+                    title="PROTECTED TARGET",
+                    subtitle="Queries on this number are restricted.",
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -3011,74 +2983,61 @@ if bot is not None:
             bot.send_message(
                 chat_id,
                 render_panel(
-                    badge="💳",
+                    badge="💰",
                     title="INSUFFICIENT CREDITS",
-                    subtitle="You need at least <b>1 credit</b> to run a lookup. Redeem a voucher or share your referral link.",
-                    kv_rows=[("Current Balance", user["balance"])],
+                    subtitle="Redeem a code or refer users to get more credits.",
+                    kv_rows=[("Balance", user["balance"])],
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
             return
 
-        status_msg = bot.send_message(
-            chat_id,
-            _progress_bar_text(f"Scanning phone shards for {digits}", 2),
-        )
-        t0 = time.perf_counter()
         try:
-            try:
-                bot.edit_message_text(
-                    _progress_bar_text(f"Querying active buckets for {digits}", 4),
-                    chat_id,
-                    status_msg.message_id,
-                )
-            except Exception:
-                pass
-            res = _search_phone_index(digits, limit=TG_RESULTS_LIMIT)
+            res, elapsed_ms, status_msg = _run_lookup_with_live_progress(
+                chat_id=chat_id,
+                query_val=digits,
+                search_fn=_search_phone_index,
+                limit=TG_RESULTS_LIMIT,
+            )
         except Exception as exc:
             global _LAST_INDEX_ERROR
             _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Phone index query failed for %s", digits)
-            err_detail = f"\n<b>Reason:</b> <code>{esc(_LAST_INDEX_ERROR)}</code>" if is_admin(uid) else ""
-            bot.edit_message_text(
-                f"<b>QUERY FAILED</b>\n{_SUB_DIVIDER}\nAn internal error occurred while querying the index.{err_detail}",
+            err_detail = f"\n<blockquote><b>Reason</b> │ {esc(_LAST_INDEX_ERROR)}</blockquote>" if is_admin(uid) else ""
+            bot.send_message(
                 chat_id,
-                status_msg.message_id,
+                f"<b>⚠️ QUERY FAILED</b>\n<blockquote>An error occurred while querying the phone index.</blockquote>{err_detail}",
             )
             return
 
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
         results = res.get("results") or []
-
         if results and not is_admin(uid):
             rem = str(update_balance(uid, -1))
         else:
-            rem = "UNLIMITED" if is_admin(uid) else str(user["balance"])
+            rem = "Unlimited" if is_admin(uid) else str(user["balance"])
 
         increment_search_stat(uid)
         u_meta = state_exec("SELECT username FROM users WHERE user_id = ?", (uid,), fetch="one")
         u_name_log = (u_meta["username"] if u_meta else "") or ""
         log_bot_activity("SEARCH_PHONE", uid, u_name_log, f"searched phone {digits} ({len(results)} matches)")
-        report = format_search_report("MOBILE NUMBER", digits, results, elapsed_ms, rem)
+        report = format_search_report("INDIAN NUMBER", digits, results, elapsed_ms, rem)
 
-        try:
-            bot.edit_message_text(
-                report,
-                chat_id,
-                status_msg.message_id,
-                reply_markup=lookup_followup_inline(is_admin(uid)),
-            )
-        except Exception:
-            bot.send_message(
-                chat_id,
-                report,
-                reply_markup=lookup_followup_inline(is_admin(uid)),
-            )
+        if status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    report,
+                    chat_id,
+                    status_msg.message_id,
+                    reply_markup=lookup_followup_inline(is_admin(uid)),
+                )
+                return
+            except Exception:
+                pass
 
         bot.send_message(
             chat_id,
-            "<b>⚡ READY FOR NEXT QUERY</b>  •  <code>Send number or use menu</code>",
-            reply_markup=main_reply_keyboard(uid),
+            report,
+            reply_markup=lookup_followup_inline(is_admin(uid)),
         )
 
     def _execute_aadhaar_lookup(uid: int, chat_id: int, raw_input: str) -> None:
@@ -3091,8 +3050,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="⚠️",
-                    title="INVALID AADHAAR NUMBER",
-                    subtitle="Provide a valid <b>12-digit</b> Aadhaar number (e.g., <code>123456789012</code>).",
+                    title="INVALID AADHAAR",
+                    subtitle="Send a valid 12-digit Aadhaar number.",
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -3104,8 +3063,8 @@ if bot is not None:
                 chat_id,
                 render_panel(
                     badge="🛡",
-                    title="PROTECTED RECORD",
-                    subtitle="Queries on this Aadhaar number are restricted by administrative policy.",
+                    title="PROTECTED TARGET",
+                    subtitle="Queries on this ID are restricted.",
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
@@ -3116,77 +3075,63 @@ if bot is not None:
             bot.send_message(
                 chat_id,
                 render_panel(
-                    badge="💳",
+                    badge="💰",
                     title="INSUFFICIENT CREDITS",
-                    subtitle="You need at least <b>1 credit</b> to run a lookup. Redeem a voucher or share your referral link.",
-                    kv_rows=[("Current Balance", user["balance"])],
+                    subtitle="Redeem a code or refer users to get more credits.",
+                    kv_rows=[("Balance", user["balance"])],
                 ),
                 reply_markup=main_reply_keyboard(uid),
             )
             return
 
-        status_msg = bot.send_message(
-            chat_id,
-            _progress_bar_text(f"Scanning Aadhaar shards for {digits}", 2),
-        )
-        t0 = time.perf_counter()
         try:
-            try:
-                bot.edit_message_text(
-                    _progress_bar_text(f"Querying active buckets for {digits}", 4),
-                    chat_id,
-                    status_msg.message_id,
-                )
-            except Exception:
-                pass
-            res = _search_aadhar_index(digits, limit=TG_RESULTS_LIMIT)
+            res, elapsed_ms, status_msg = _run_lookup_with_live_progress(
+                chat_id=chat_id,
+                query_val=digits,
+                search_fn=_search_aadhar_index,
+                limit=TG_RESULTS_LIMIT,
+            )
         except Exception as exc:
             global _LAST_INDEX_ERROR
             _LAST_INDEX_ERROR = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.exception("Aadhaar index query failed")
-            err_detail = f"\n<b>Reason:</b> <code>{esc(_LAST_INDEX_ERROR)}</code>" if is_admin(uid) else ""
-            bot.edit_message_text(
-                f"<b>QUERY FAILED</b>\n{_SUB_DIVIDER}\nAn internal error occurred while querying the index.{err_detail}",
+            err_detail = f"\n<blockquote><b>Reason</b> │ {esc(_LAST_INDEX_ERROR)}</blockquote>" if is_admin(uid) else ""
+            bot.send_message(
                 chat_id,
-                status_msg.message_id,
+                f"<b>⚠️ QUERY FAILED</b>\n<blockquote>An error occurred while querying the Aadhaar index.</blockquote>{err_detail}",
             )
             return
 
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
         results = res.get("results") or []
-
         if results and not is_admin(uid):
             rem = str(update_balance(uid, -1))
         else:
-            rem = "UNLIMITED" if is_admin(uid) else str(user["balance"])
+            rem = "Unlimited" if is_admin(uid) else str(user["balance"])
 
         increment_search_stat(uid)
         u_meta = state_exec("SELECT username FROM users WHERE user_id = ?", (uid,), fetch="one")
         u_name_log = (u_meta["username"] if u_meta else "") or ""
         log_bot_activity("SEARCH_AADHAAR", uid, u_name_log, f"searched aadhaar {digits} ({len(results)} matches)")
-        report = format_search_report("AADHAAR NUMBER", digits, results, elapsed_ms, rem)
+        report = format_search_report("AADHAAR LOOKUP", digits, results, elapsed_ms, rem)
 
-        try:
-            bot.edit_message_text(
-                report,
-                chat_id,
-                status_msg.message_id,
-                reply_markup=lookup_followup_inline(is_admin(uid)),
-            )
-        except Exception:
-            bot.send_message(
-                chat_id,
-                report,
-                reply_markup=lookup_followup_inline(is_admin(uid)),
-            )
+        if status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    report,
+                    chat_id,
+                    status_msg.message_id,
+                    reply_markup=lookup_followup_inline(is_admin(uid)),
+                )
+                return
+            except Exception:
+                pass
 
         bot.send_message(
             chat_id,
-            "<b>⚡ READY FOR NEXT QUERY</b>  •  <code>Send number or use menu</code>",
-            reply_markup=main_reply_keyboard(uid),
+            report,
+            reply_markup=lookup_followup_inline(is_admin(uid)),
         )
 
-    # ── Reply Keyboard & Direct-Number Router ────────────────────────────────
     @bot.message_handler(func=lambda m: True)
     def handle_text_menu(message: telebot.types.Message) -> None:
         uid = message.from_user.id
@@ -3195,7 +3140,7 @@ if bot is not None:
         if text == BTN_CANCEL:
             bot.send_message(
                 message.chat.id,
-                "<b>⚡ MAIN MENU READY</b>  •  <code>Select a service below</code>",
+                "<b>⚡ QUICK SERVICES READY</b>",
                 reply_markup=main_reply_keyboard(uid),
             )
             return
@@ -3207,13 +3152,10 @@ if bot is not None:
             msg = bot.send_message(
                 message.chat.id,
                 render_panel(
-                    badge="📱",
-                    title="PHONE NUMBER LOOKUP",
-                    subtitle="Enter the <b>10-digit mobile number</b> to query across active buckets.",
-                    kv_rows=[
-                        ("Format", "10 digits (e.g. 9876543210)"),
-                        ("Index", "Dedicated Phone Shards"),
-                    ],
+                    badge="📞",
+                    title="INDIAN NUMBER LOOKUP",
+                    subtitle="Send the 10-digit mobile number to search.",
+                    kv_rows=[("Format", "10 digits (e.g. 9876543210)"), ("Index", "Phone Shards")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -3223,13 +3165,10 @@ if bot is not None:
             msg = bot.send_message(
                 message.chat.id,
                 render_panel(
-                    badge="🆔",
-                    title="AADHAAR NUMBER LOOKUP",
-                    subtitle="Enter the <b>12-digit Aadhaar number</b> to query across active buckets.",
-                    kv_rows=[
-                        ("Format", "12 digits (e.g. 123456789012)"),
-                        ("Index", "Dedicated Aadhaar Shards"),
-                    ],
+                    badge="🪪",
+                    title="AADHAAR LOOKUP",
+                    subtitle="Send the 12-digit Aadhaar number to search.",
+                    kv_rows=[("Format", "12 digits (e.g. 123456789012)"), ("Index", "Aadhaar Shards")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -3243,12 +3182,9 @@ if bot is not None:
                 message.chat.id,
                 render_panel(
                     badge="🎟",
-                    title="REDEEM VOUCHER CODE",
-                    subtitle="Send your promotional or gift voucher code below to credit your account.",
-                    kv_rows=[
-                        ("Format", "ALPHANUMERIC CODE"),
-                        ("Credit", "Instant wallet top-up"),
-                    ],
+                    title="REDEEM CODE",
+                    subtitle="Send your voucher code to add credits.",
+                    kv_rows=[("Format", "Voucher code"), ("Reward", "Instant credit top-up")],
                 ),
                 reply_markup=cancel_reply_keyboard(),
             )
@@ -3261,7 +3197,6 @@ if bot is not None:
             cmd_admin(message)
 
         else:
-            # Auto-route raw 10-digit phone or 12-digit Aadhaar numbers typed directly in chat
             digits_only = "".join(ch for ch in text if ch.isdigit())
             if len(digits_only) == 12 and len(text) <= 16:
                 _execute_aadhaar_lookup(uid, message.chat.id, digits_only)
@@ -3273,16 +3208,11 @@ if bot is not None:
             bot.send_message(
                 message.chat.id,
                 render_panel(
-                    badge="🧭",
-                    title="COMMAND ROUTER",
-                    subtitle="Select an action from the menu or send a formatted lookup command.",
-                    kv_rows=[
-                        ("Phone", "/phone <10-digit>"),
-                        ("Aadhaar", "/aadhaar <12-digit>"),
-                        ("Direct", "Paste 10 or 12 digits"),
-                    ],
+                    badge="⚡",
+                    title="QUICK SERVICES",
+                    subtitle="Tap a service below or send a 10 or 12-digit number.",
                 ),
-                reply_markup=main_reply_keyboard(uid),
+                reply_markup=quick_services_inline(is_admin(uid)),
             )
 
 
@@ -3292,13 +3222,13 @@ def _configure_bot_commands() -> None:
     try:
         bot.set_my_commands(
             [
-                telebot.types.BotCommand("start", "Launch main portal & profile"),
-                telebot.types.BotCommand("phone", "Search by 10-digit phone number"),
+                telebot.types.BotCommand("start", "Open quick services menu"),
+                telebot.types.BotCommand("phone", "Search by 10-digit mobile number"),
                 telebot.types.BotCommand("aadhaar", "Search by 12-digit Aadhaar number"),
-                telebot.types.BotCommand("profile", "View profile, tier & credits"),
-                telebot.types.BotCommand("redeem", "Redeem a credit voucher code"),
-                telebot.types.BotCommand("ping", "Check bot latency & bucket status"),
-                telebot.types.BotCommand("help", "View command reference"),
+                telebot.types.BotCommand("profile", "View profile & credits"),
+                telebot.types.BotCommand("redeem", "Redeem a voucher code"),
+                telebot.types.BotCommand("ping", "Check service status"),
+                telebot.types.BotCommand("help", "View commands & guide"),
             ]
         )
     except Exception as exc:
@@ -3314,7 +3244,7 @@ def _start_telegram_polling() -> threading.Thread | None:
     _configure_bot_commands()
 
     def _poll() -> None:
-        logger.info("Starting Telegram bot polling thread (@%s).", _get_bot_username() or "unknown")
+        logger.info("Starting Telegram bot polling thread.")
         while True:
             try:
                 bot.infinity_polling(
@@ -3340,7 +3270,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     loop.run_in_executor(executor, _warmup_duckdb_connections)
     _start_telegram_polling()
     ping_task = asyncio.create_task(_self_and_external_ping_loop())
-    logger.info("ICMR + HITEK Search Service started on port %s.", APP_PORT)
+    logger.info("Search Service started on port %s.", APP_PORT)
     try:
         yield
     finally:
@@ -3367,7 +3297,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         logger.info("Service shutdown completed.")
 
 
-# ── FastAPI Application (Separate & Unified Endpoints + /health) ─────────────
+# ── FastAPI Application (Endpoints + /health) ────────────────────────────────
 class BatchQueryItem(BaseModel):
     field: str = Field(default="phoneNumber")
     value: str = Field(default="")
@@ -3381,8 +3311,8 @@ class BatchRequest(BaseModel):
 
 
 fastapi_app = FastAPI(
-    title="ICMR + HITEK Search API",
-    version="2.3.0",
+    title="Search Service API",
+    version="2.4.0",
     lifespan=lifespan,
 )
 
@@ -3390,7 +3320,7 @@ fastapi_app = FastAPI(
 @fastapi_app.get("/")
 def root() -> dict[str, Any]:
     return {
-        "app": "ICMR + HITEK Search API",
+        "app": "Search Service API",
         "records": TOTAL_RECORDS,
         "bucket": HF_BUCKET_ID,
         "indexes": {
@@ -3586,8 +3516,8 @@ def search_aadhaar_ui(aadhar: str, limit: int) -> str:
 
 
 def build_ui() -> gr.Blocks:
-    with gr.Blocks(title="ICMR + HITEK Search") as demo:
-        gr.Markdown("# ICMR + HITEK Search Portal")
+    with gr.Blocks(title="Search Portal") as demo:
+        gr.Markdown("# Search Portal")
         gr.Markdown("Query **2.5 billion** records directly from HuggingFace remote Parquet indexes.")
 
         with gr.Tabs():
