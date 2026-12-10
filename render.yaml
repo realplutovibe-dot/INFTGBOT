@@ -2,7 +2,7 @@ services:
   - type: web
     name: icmr-hitek-search-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python hosting.py
     healthCheckPath: /health
@@ -17,9 +17,9 @@ services:
       - key: FORCE_CHANNELS
         value: ""
       - key: DEFAULT_SIGNUP_CREDITS
-        value: "5"
-      - key: TG_RESULTS_LIMIT
         value: "3"
+      - key: TG_RESULTS_LIMIT
+        value: "5"
       - key: BOT_STATE_DB
         value: /tmp/bot_state.sqlite3
       - key: ICMR_HF_BUCKETS
@@ -37,7 +37,7 @@ services:
       - key: DUCKDB_MEMORY_LIMIT
         value: 256MB
       - key: GITHUB_BACKUP_ENABLED
-        value: "false"
+        value: "true"
       - key: GITHUB_TOKEN
         sync: false
       - key: GITHUB_BACKUP_REPO
