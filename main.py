@@ -1164,8 +1164,10 @@ def _run_lookup_with_live_progress(
             status_msg = bot.send_message(
                 chat_id,
                 _render_smooth_bar(8, "Initializing query session...", query_val),
+                reply_markup=main_reply_keyboard(chat_id),
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to send initial progress bar message: %s", exc)
             status_msg = None
 
     # Pace stages smoothly across ~8s so it doesn't hit 91% in 1.2s while shards are still scanning
@@ -2858,7 +2860,6 @@ if bot is not None:
 
     def _step_phone_search(message: telebot.types.Message) -> None:
         uid = message.from_user.id
-        _safe_delete_msg(message.chat.id, message.message_id)
         text = (message.text or "").strip()
         if text == BTN_CANCEL or text.lower() in {"/cancel", "/back"}:
             bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
@@ -2867,7 +2868,6 @@ if bot is not None:
 
     def _step_aadhaar_search(message: telebot.types.Message) -> None:
         uid = message.from_user.id
-        _safe_delete_msg(message.chat.id, message.message_id)
         text = (message.text or "").strip()
         if text == BTN_CANCEL or text.lower() in {"/cancel", "/back"}:
             bot.send_message(message.chat.id, "<b>✖ CANCELLED</b>", reply_markup=main_reply_keyboard(uid))
@@ -2958,31 +2958,31 @@ if bot is not None:
             reply_markup=main_reply_keyboard(uid),
         )
 
-def _deliver_search_report(
-    chat_id: int,
-    status_msg: Any,
-    report: str,
-    reply_markup: Any,
-) -> None:
-    safe_report = report if len(report) <= 4000 else report[:3950] + "\n...<i>(truncated)</i>"
-    if status_msg is not None:
-        try:
-            bot.edit_message_text(
-                safe_report,
-                chat_id,
-                status_msg.message_id,
-                reply_markup=reply_markup,
-            )
-            return
-        except Exception as exc:
-            logger.debug("Could not edit progress message with report, falling back to delete+send: %s", exc)
-            _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
+    def _deliver_search_report(
+        chat_id: int,
+        status_msg: Any,
+        report: str,
+        reply_markup: Any,
+    ) -> None:
+        safe_report = report if len(report) <= 4000 else report[:3950] + "\n...<i>(truncated)</i>"
+        if status_msg is not None:
+            try:
+                bot.edit_message_text(
+                    safe_report,
+                    chat_id,
+                    status_msg.message_id,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Exception as exc:
+                logger.debug("Could not edit progress message with report, falling back to delete+send: %s", exc)
+                _safe_delete_msg(chat_id, getattr(status_msg, "message_id", None))
 
-    bot.send_message(
-        chat_id,
-        safe_report,
-        reply_markup=reply_markup,
-    )
+        bot.send_message(
+            chat_id,
+            safe_report,
+            reply_markup=reply_markup,
+        )
 
     def _execute_phone_lookup(uid: int, chat_id: int, raw_input: str) -> None:
         if not _guard_access(uid, chat_id):
