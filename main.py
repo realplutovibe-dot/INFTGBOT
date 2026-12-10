@@ -130,7 +130,7 @@ APP_PORT = os.environ.get("PORT", "8000")
 DUPLICATE_CAP = 2
 TOTAL_RECORDS = 2_504_793_870
 NUM_INDEX_SHARDS = 7
-SEARCH_TIME_BUDGET_SECONDS = max(8.0, min(18.0, float(os.environ.get("ICMR_SEARCH_BUDGET_SEC", "16.0"))))
+SEARCH_TIME_BUDGET_SECONDS = max(15.0, float(os.environ.get("ICMR_SEARCH_BUDGET_SEC", "45.0")))
 SHARD_MAX_RETRIES = max(0, int(os.environ.get("ICMR_SHARD_RETRIES", "1")))
 MAX_CONSECUTIVE_SHARD_ERRORS = max(4, int(os.environ.get("ICMR_MAX_SHARD_ERRORS", "8")))
 
@@ -1245,7 +1245,7 @@ def _run_lookup_with_live_progress(
                 pass
 
     # Gently tick elapsed time while waiting on remaining shards without deleting the bar
-    hard_wait_sec = min(22.0, SEARCH_TIME_BUDGET_SECONDS + 4.0)
+    hard_wait_sec = max(45.0, SEARCH_TIME_BUDGET_SECONDS + 10.0)
     tick_pct = 96
     while not done_event.is_set():
         if done_event.wait(timeout=1.25):
