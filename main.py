@@ -1956,6 +1956,22 @@ if bot is not None:
                 _execute_phone_lookup(uid, message.chat.id, digits_only)
                 return
             bot.send_message(message.chat.id, render_panel(badge="⚡", title="QUICK SERVICES", subtitle="Tap a service below or send a 10 or 12-digit number."), reply_markup=quick_services_inline(is_admin(uid)))
+def _start_telegram_polling() -> None:
+    if bot is None:
+        return
+
+    def _poll_worker() -> None:
+        while True:
+            try:
+                bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
+            except Exception as exc:
+                logger.warning("Telegram polling error: %s", exc)
+                time.sleep(3)
+
+    threading.Thread(target=_poll_worker, name="tg_polling", daemon=True).start()
+
+
+
 # ── Lifespan & Background Tasks ──────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
