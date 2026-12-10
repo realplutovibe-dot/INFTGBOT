@@ -19,7 +19,7 @@ services:
       - key: DEFAULT_SIGNUP_CREDITS
         value: "3"
       - key: TG_RESULTS_LIMIT
-        value: "5"
+        value: "3"
       - key: BOT_STATE_DB
         value: /tmp/bot_state.sqlite3
       - key: ICMR_HF_BUCKETS
